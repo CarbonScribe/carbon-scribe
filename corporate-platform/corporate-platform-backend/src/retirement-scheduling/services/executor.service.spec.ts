@@ -77,7 +77,9 @@ function createFakePrisma() {
     executions,
     retirementSchedule: table(schedules),
     scheduleExecution: table(executions),
-    $transaction: jest.fn(async (ops: Promise<any>[]) => Promise.all(ops)),
+    $transaction: jest.fn(async (ops: any) =>
+      Array.isArray(ops) ? Promise.all(ops) : ops({}),
+    ),
   };
 }
 
@@ -106,48 +108,23 @@ function dueSchedule(id: string, nextRunDate: Date) {
 }
 
 describe('ExecutorService', () => {
-  let service: ExecutorService;
-  let prisma: any;
-  let scheduleService: any;
-
-  const schedule = {
-    id: 'sched_1',
-    companyId: 'company_1',
-    createdBy: 'user_1',
-    name: 'Annual retirement',
-    amount: 10,
-    creditSelection: 'automatic',
-    creditIds: [],
-    frequency: 'annual',
-    interval: 1,
-    nextRunDate: new Date('2026-02-23T12:00:00.000Z'),
-    isActive: true,
-    runCount: 0,
-    notifyAfter: true,
-  };
+  const now = new Date('2026-02-23T12:00:00.000Z');
+  let prisma: ReturnType<typeof createFakePrisma>;
+  let performRetirement: jest.SpyInstance;
 
   beforeEach(() => {
-    prisma = {
-      retirementSchedule: {
-        findMany: jest.fn().mockResolvedValue([]),
-        findUnique: jest.fn().mockResolvedValue(schedule),
-        update: jest.fn().mockResolvedValue({}),
-      },
-      scheduleExecution: {
-        findMany: jest.fn().mockResolvedValue([]),
-        create: jest.fn().mockResolvedValue({
-          id: 'exec_1',
-          scheduleId: schedule.id,
-          retryCount: 0,
-        }),
-        update: jest.fn().mockResolvedValue({}),
-      },
-      credit: { findMany: jest.fn().mockResolvedValue([]) },
-    };
-    scheduleService = {
-      calculateNextRunDate: jest.fn(() => new Date('2027-02-23T12:00:00.000Z')),
-    };
-    service = new ExecutorService(prisma, scheduleService);
+    prisma = createFakePrisma();
+    performRetirement = jest
+      .spyOn(ExecutorService.prototype as any, 'performRetirement')
+      .mockImplementation(async () => {
+        // Yield so concurrent runners genuinely interleave.
+        await new Promise((r) => setTimeout(r, 5));
+        return {
+          amountRetired: 5,
+          retirementIds: ['ret_1'],
+          remainingAmount: 0,
+        };
+      });
   });
 
   afterEach(() => jest.restoreAllMocks());
@@ -205,7 +182,7 @@ describe('ExecutorService', () => {
     prisma.schedules.set('s1', dueSchedule('s1', now));
     await newInstance().executeDueSchedules(now);
     await newInstance().executeDueSchedules(now);
-    expect(performRetirement).toHaveBeenCalledTimes(1);
+    expect(prisma.schedules.get('s1').runCount).toBe(1);
   });
 
   it('skips a schedule whose lease is held and reclaims it once the lease expires', async () => {
@@ -229,7 +206,6 @@ describe('ExecutorService', () => {
   });
 
   it('retries a failed execution exactly once across two concurrent runners', async () => {
-    // A schedule whose last run failed: still "due", plus a retriable row.
     prisma.schedules.set('s1', {
       ...dueSchedule('s1', new Date(now.getTime() + 60_000)),
     });
@@ -242,7 +218,6 @@ describe('ExecutorService', () => {
       lockedUntil: null,
       lockedBy: null,
     });
-
     const [a, b] = await Promise.all([
       newInstance().executeDueSchedules(now),
       newInstance().executeDueSchedules(now),
@@ -273,26 +248,32 @@ describe('ExecutorService', () => {
 
   it('does not retry permanent errors and pauses the schedule', async () => {
     const logSpy = jest.spyOn(Logger.prototype, 'log').mockImplementation();
-    (service as any).performRetirement = jest
-      .fn()
-      .mockRejectedValue(new Error('Insufficient balance for credit'));
+    prisma.schedules.set('s1', {
+      ...dueSchedule('s1', now),
+      creditSelection: 'automatic',
+      creditIds: [],
+    });
+    performRetirement.mockRejectedValue(
+      new Error('Insufficient balance for credit'),
+    );
 
-    const result = await service.executeNow(schedule.id);
+    const result = await newInstance().executeNow('s1');
 
     expect(result.status).toBe('dead');
     expect(result.errorCategory).toBe('permanent');
     expect(result.nextRetryDate).toBeNull();
 
-    const execUpdate = prisma.scheduleExecution.update.mock.calls[0][0].data;
-    expect(execUpdate.status).toBe('dead');
-    expect(execUpdate.errorCategory).toBe('permanent');
-    expect(execUpdate.retryCount).toEqual({ increment: 1 });
-    expect(execUpdate.nextRetryDate).toBeNull();
+    const execution = [...prisma.executions.values()][0];
+    expect(execution.status).toBe('dead');
+    expect(execution.errorCategory).toBe('permanent');
+    expect(execution.retryCount).toBe(1);
+    expect(execution.nextRetryDate).toBeNull();
+    expect(execution.lockedUntil).toBeNull();
 
-    const scheduleUpdate =
-      prisma.retirementSchedule.update.mock.calls[0][0].data;
-    expect(scheduleUpdate.isActive).toBe(false);
-    expect(scheduleUpdate.pausedReason).toContain('permanent');
+    const updatedSchedule = prisma.schedules.get('s1');
+    expect(updatedSchedule.isActive).toBe(false);
+    expect(updatedSchedule.pausedReason).toContain('permanent');
+    expect(updatedSchedule.lockedUntil).toBeNull();
 
     expect(logSpy).toHaveBeenCalledWith(
       expect.stringContaining('retirement-schedule-paused'),
@@ -300,41 +281,48 @@ describe('ExecutorService', () => {
   });
 
   it('treats insufficient balance result as a permanent failure', async () => {
-    (service as any).performRetirement = jest.fn().mockResolvedValue({
+    prisma.schedules.set('s1', {
+      ...dueSchedule('s1', now),
+      creditSelection: 'automatic',
+      creditIds: [],
+    });
+    performRetirement.mockResolvedValue({
       retirementIds: [],
       amountRetired: 0,
       remainingAmount: 10,
     });
 
-    const result = await service.executeNow(schedule.id);
+    const result = await newInstance().executeNow('s1');
 
     expect(result.errorCategory).toBe('permanent');
     expect(result.status).toBe('dead');
-    expect(
-      prisma.retirementSchedule.update.mock.calls[0][0].data.isActive,
-    ).toBe(false);
+    expect(prisma.schedules.get('s1').isActive).toBe(false);
+    expect([...prisma.executions.values()][0].errorCategory).toBe('permanent');
   });
 
   it('retries transient errors with exponential backoff and jitter', async () => {
     const nowSpy = jest.spyOn(Date, 'now').mockReturnValue(1_000_000);
     const randomSpy = jest.spyOn(Math, 'random').mockReturnValue(0);
-    (service as any).performRetirement = jest
-      .fn()
-      .mockRejectedValue(new Error('RPC network timeout'));
+    prisma.schedules.set('s1', {
+      ...dueSchedule('s1', now),
+      creditSelection: 'automatic',
+      creditIds: [],
+    });
+    performRetirement.mockRejectedValue(new Error('RPC network timeout'));
 
-    const result = await service.executeNow(schedule.id);
+    const result = await newInstance().executeNow('s1');
 
     expect(result.status).toBe('failed');
     expect(result.errorCategory).toBe('transient');
     expect(result.nextRetryDate).not.toBeNull();
 
-    const update = prisma.scheduleExecution.update.mock.calls[0][0].data;
-    expect(update.status).toBe('failed');
-    expect(update.errorCategory).toBe('transient');
-    expect(update.nextRetryDate.getTime()).toBe(1_000_000 + 60 * 1000);
-    expect(
-      prisma.retirementSchedule.update.mock.calls[0][0].data.isActive,
-    ).toBe(undefined);
+    const execution = [...prisma.executions.values()][0];
+    expect(execution.status).toBe('failed');
+    expect(execution.errorCategory).toBe('transient');
+    expect(execution.nextRetryDate.getTime()).toBe(1_000_000 + 60 * 1000);
+    expect(prisma.schedules.get('s1').isActive).toBe(true);
+    expect(prisma.schedules.get('s1').pausedReason).toBeUndefined();
+    expect(prisma.schedules.get('s1').lockedUntil).toBeNull();
 
     nowSpy.mockRestore();
     randomSpy.mockRestore();
@@ -342,29 +330,33 @@ describe('ExecutorService', () => {
 
   it('marks the execution dead, pauses the schedule, and notifies when retries are exhausted', async () => {
     const logSpy = jest.spyOn(Logger.prototype, 'log').mockImplementation();
-    prisma.scheduleExecution.create.mockResolvedValue({
-      id: 'exec_exhausted',
-      scheduleId: schedule.id,
-      retryCount: 2,
+    prisma.schedules.set('s1', {
+      ...dueSchedule('s1', new Date(now.getTime() + 60_000)),
+      creditSelection: 'automatic',
+      creditIds: [],
     });
-    (service as any).performRetirement = jest
-      .fn()
-      .mockRejectedValue(new Error('RPC connection refused'));
+    prisma.executions.set('exec_exhausted', {
+      id: 'exec_exhausted',
+      scheduleId: 's1',
+      status: 'failed',
+      retryCount: 2,
+      nextRetryDate: now,
+      lockedUntil: null,
+      lockedBy: null,
+    });
+    performRetirement.mockRejectedValue(new Error('RPC connection refused'));
 
-    const result = await service.executeNow(schedule.id);
+    await newInstance().executeDueSchedules(now);
 
-    expect(result.status).toBe('dead');
-    expect(result.errorCategory).toBe('transient');
-    expect(result.retryCount).toBe(3);
+    const execution = prisma.executions.get('exec_exhausted');
+    expect(execution.status).toBe('dead');
+    expect(execution.errorCategory).toBe('transient');
+    expect(execution.retryCount).toBe(3);
+    expect(execution.nextRetryDate).toBeNull();
 
-    const execUpdate = prisma.scheduleExecution.update.mock.calls[0][0].data;
-    expect(execUpdate.status).toBe('dead');
-    expect(execUpdate.nextRetryDate).toBeNull();
-
-    const scheduleUpdate =
-      prisma.retirementSchedule.update.mock.calls[0][0].data;
-    expect(scheduleUpdate.isActive).toBe(false);
-    expect(scheduleUpdate.pausedReason).toContain('failed attempts');
+    const updatedSchedule = prisma.schedules.get('s1');
+    expect(updatedSchedule.isActive).toBe(false);
+    expect(updatedSchedule.pausedReason).toContain('failed attempts');
 
     expect(logSpy).toHaveBeenCalledWith(
       expect.stringContaining('retirement-schedule-paused'),
@@ -394,6 +386,7 @@ describe('error classification and backoff', () => {
     const config = resolveRetryConfig({
       RETIREMENT_RETRY_BASE_MS: '1000',
       RETIREMENT_RETRY_MAX_MS: '5000',
+      RETRY_MAX_ATTEMPTS: '3',
       RETIREMENT_RETRY_MAX_ATTEMPTS: '3',
     } as any);
 

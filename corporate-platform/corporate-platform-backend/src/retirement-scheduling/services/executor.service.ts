@@ -149,7 +149,7 @@ export class ExecutorService {
       where: {
         id: executionId,
         status: 'failed',
-        retryCount: { lt: 3 },
+        retryCount: { lt: this.retryConfig.maxAttempts },
         nextRetryDate: { lte: now },
         ...unlocked(now),
       },
@@ -216,16 +216,17 @@ export class ExecutorService {
       const completedStatus =
         result.remainingAmount > 0 ? 'partial' : 'success';
 
-      const executionStatus =
-        completedStatus === 'success' || completedStatus === 'partial'
-          ? 'completed'
-          : 'failed';
-
       const now = new Date();
+      const nextRunDate = this.scheduleService.calculateNextRunDate(
+        schedule.nextRunDate,
+        schedule.frequency,
+        schedule.interval,
+      );
+
       const executionUpdate = prisma.scheduleExecution.update({
         where: { id: execution.id },
         data: {
-          status: executionStatus,
+          status: 'completed',
           amountRetired: result.amountRetired,
           retirementIds: result.retirementIds,
           errorMessage:
@@ -234,17 +235,12 @@ export class ExecutorService {
               : null,
           errorCategory: null,
           nextRetryDate: null,
+          lockedUntil: null,
+          lockedBy: null,
         } as any,
       });
 
-      const now = new Date();
-      const nextRunDate = this.scheduleService.calculateNextRunDate(
-        schedule.nextRunDate,
-        schedule.frequency,
-        schedule.interval,
-      );
-
-      await prisma.retirementSchedule.update({
+      const scheduleUpdate = prisma.retirementSchedule.update({
         where: { id: schedule.id },
         data: {
           lastRunDate: now,
@@ -253,8 +249,15 @@ export class ExecutorService {
           nextRunDate,
           isActive:
             schedule.frequency === 'one-time' ? false : schedule.isActive,
+          lockedUntil: null,
+          lockedBy: null,
         } as any,
       });
+
+      // The execution record, the nextRunDate advance and the lease release
+      // commit together, so a run is never recorded without its schedule
+      // moving on (or vice versa).
+      await prisma.$transaction([executionUpdate, scheduleUpdate]);
 
       if (schedule.notifyAfter) {
         this.logger.log(
@@ -313,17 +316,6 @@ export class ExecutorService {
       ? new Date(Date.now() + computeRetryDelay(attempt, this.retryConfig))
       : null;
 
-    await prisma.scheduleExecution.update({
-      where: { id: execution.id },
-      data: {
-        status: canRetry ? 'failed' : 'dead',
-        errorMessage: message,
-        errorCategory: category,
-        retryCount: { increment: 1 },
-        nextRetryDate,
-      } as any,
-    });
-
     const now = new Date();
     const pausedReason = isDead
       ? isPermanent
@@ -331,14 +323,31 @@ export class ExecutorService {
         : `Paused after ${this.retryConfig.maxAttempts} failed attempts: ${message}`
       : null;
 
-    await prisma.retirementSchedule.update({
+    const executionUpdate = prisma.scheduleExecution.update({
+      where: { id: execution.id },
+      data: {
+        status: canRetry ? 'failed' : 'dead',
+        errorMessage: message,
+        errorCategory: category,
+        retryCount: { increment: 1 },
+        nextRetryDate,
+        lockedUntil: null,
+        lockedBy: null,
+      } as any,
+    });
+
+    const scheduleUpdate = prisma.retirementSchedule.update({
       where: { id: schedule.id },
       data: {
         lastRunDate: now,
         lastRunStatus: 'failed',
+        lockedUntil: null,
+        lockedBy: null,
         ...(isDead ? { isActive: false, pausedReason } : {}),
       } as any,
     });
+
+    await prisma.$transaction([executionUpdate, scheduleUpdate]);
 
     if (isDead) {
       this.sendFailureNotification({
