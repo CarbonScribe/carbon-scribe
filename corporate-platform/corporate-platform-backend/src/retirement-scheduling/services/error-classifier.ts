@@ -29,9 +29,7 @@ const TRANSIENT_PATTERNS: RegExp[] = [
   /socket hang up|fetch failed/i,
 ];
 
-export function classifyExecutionError(
-  error: unknown,
-): ExecutionErrorCategory {
+export function classifyExecutionError(error: unknown): ExecutionErrorCategory {
   const message =
     error instanceof Error
       ? error.message
@@ -58,18 +56,12 @@ function readPositiveInt(value: string | undefined, fallback: number): number {
 export function resolveRetryConfig(
   env: NodeJS.ProcessEnv = process.env,
 ): RetryConfig {
-  const baseDelayMs = readPositiveInt(
-    env.RETIREMENT_RETRY_BASE_MS,
-    60 * 1000,
-  );
+  const baseDelayMs = readPositiveInt(env.RETIREMENT_RETRY_BASE_MS, 60 * 1000);
   const maxDelayMs = readPositiveInt(
     env.RETIREMENT_RETRY_MAX_MS,
     60 * 60 * 1000,
   );
-  const maxAttempts = readPositiveInt(
-    env.RETIREMENT_RETRY_MAX_ATTEMPTS,
-    3,
-  );
+  const maxAttempts = readPositiveInt(env.RETIREMENT_RETRY_MAX_ATTEMPTS, 3);
   const jitterRatioRaw = Number(env.RETIREMENT_RETRY_JITTER_RATIO);
   const jitterRatio =
     Number.isFinite(jitterRatioRaw) && jitterRatioRaw >= 0

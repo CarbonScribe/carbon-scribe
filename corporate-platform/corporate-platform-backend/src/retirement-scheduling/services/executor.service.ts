@@ -251,7 +251,8 @@ export class ExecutorService {
           lastRunStatus: completedStatus,
           runCount: { increment: 1 },
           nextRunDate,
-          isActive: schedule.frequency === 'one-time' ? false : schedule.isActive,
+          isActive:
+            schedule.frequency === 'one-time' ? false : schedule.isActive,
         } as any,
       });
 

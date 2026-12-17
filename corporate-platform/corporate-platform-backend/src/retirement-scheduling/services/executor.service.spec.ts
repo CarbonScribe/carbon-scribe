@@ -289,8 +289,8 @@ describe('ExecutorService', () => {
     expect(execUpdate.retryCount).toEqual({ increment: 1 });
     expect(execUpdate.nextRetryDate).toBeNull();
 
-    const scheduleUpdate = prisma.retirementSchedule.update.mock.calls[0][0]
-      .data;
+    const scheduleUpdate =
+      prisma.retirementSchedule.update.mock.calls[0][0].data;
     expect(scheduleUpdate.isActive).toBe(false);
     expect(scheduleUpdate.pausedReason).toContain('permanent');
 
@@ -310,9 +310,9 @@ describe('ExecutorService', () => {
 
     expect(result.errorCategory).toBe('permanent');
     expect(result.status).toBe('dead');
-    expect(prisma.retirementSchedule.update.mock.calls[0][0].data.isActive).toBe(
-      false,
-    );
+    expect(
+      prisma.retirementSchedule.update.mock.calls[0][0].data.isActive,
+    ).toBe(false);
   });
 
   it('retries transient errors with exponential backoff and jitter', async () => {
@@ -332,9 +332,9 @@ describe('ExecutorService', () => {
     expect(update.status).toBe('failed');
     expect(update.errorCategory).toBe('transient');
     expect(update.nextRetryDate.getTime()).toBe(1_000_000 + 60 * 1000);
-    expect(prisma.retirementSchedule.update.mock.calls[0][0].data.isActive).toBe(
-      undefined,
-    );
+    expect(
+      prisma.retirementSchedule.update.mock.calls[0][0].data.isActive,
+    ).toBe(undefined);
 
     nowSpy.mockRestore();
     randomSpy.mockRestore();
@@ -361,8 +361,8 @@ describe('ExecutorService', () => {
     expect(execUpdate.status).toBe('dead');
     expect(execUpdate.nextRetryDate).toBeNull();
 
-    const scheduleUpdate = prisma.retirementSchedule.update.mock.calls[0][0]
-      .data;
+    const scheduleUpdate =
+      prisma.retirementSchedule.update.mock.calls[0][0].data;
     expect(scheduleUpdate.isActive).toBe(false);
     expect(scheduleUpdate.pausedReason).toContain('failed attempts');
 
@@ -384,7 +384,9 @@ describe('error classification and backoff', () => {
       'permanent',
     );
     expect(classifyExecutionError(new Error('RPC timeout'))).toBe('transient');
-    expect(classifyExecutionError(new Error('Network error'))).toBe('transient');
+    expect(classifyExecutionError(new Error('Network error'))).toBe(
+      'transient',
+    );
     expect(classifyExecutionError(new Error('Unexpected'))).toBe('unknown');
   });
 
