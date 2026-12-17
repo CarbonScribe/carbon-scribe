@@ -6,6 +6,23 @@ generator client {
   provider = "prisma-client-js"
 }
 
+model OutboxEvent {
+  id          String    @id @default(cuid())
+  topic       String
+  payload     Json
+  key         String
+  status      String    @default("pending")
+  createdAt   DateTime  @default(now())
+  publishedAt DateTime?
+  attempts    Int       @default(0)
+  nextAttemptAt DateTime?
+
+  @@unique([topic, key])
+  @@index([status, createdAt])
+  @@index([status, nextAttemptAt])
+  @@map("outbox_events")
+}
+
 model Company {
   id                     String @id @default(cuid())
   name                   String
@@ -39,6 +56,7 @@ model Company {
   auditEvents              AuditEvent[]
   emissionSources          EmissionSource[]
   emissionRecords          EmissionRecord[]
+  idempotencyRecords       IdempotencyRecord[]
 
   materialityAssessments MaterialityAssessment[]
   esrsDisclosures        EsrsDisclosure[]
@@ -163,6 +181,7 @@ model Credit {
   // Blockchain
   assetCode  String?
   issuer     String?
+  verificationDocumentUrl String?
   contractId String?
   createdAt  DateTime @default(now())
   updatedAt  DateTime @updatedAt
@@ -495,8 +514,12 @@ model Session {
   ipAddress    String?
   expiresAt    DateTime
   isValid      Boolean   @default(true)
-  createdAt    DateTime  @default(now())
-  lastUsedAt   DateTime?
+  createdAt            DateTime  @default(now())
+  lastUsedAt           DateTime?
+  previousRefreshToken String?
+  deviceId             String?
+  failedAttempts       Int       @default(0)
+  lockedUntil          DateTime?
 
   @@index([refreshToken])
   @@index([expiresAt])
@@ -681,11 +704,13 @@ model Bid {
   bidPrice  Float
   quantity  Int
   status    String
+  idempotencyKey String?
   createdAt DateTime @default(now())
 
   @@index([auctionId])
   @@index([companyId])
   @@index([userId])
+  @@unique([auctionId, userId, idempotencyKey])
 }
 
 model RetirementSchedule {
@@ -715,6 +740,10 @@ model RetirementSchedule {
   runCount         Int                 @default(0)
   notifyBefore     Int?
   notifyAfter      Boolean             @default(true)
+  /// Execution lease (#814): set atomically by the runner instance that
+  /// claims this schedule; a run is only started when it is null or expired.
+  lockedUntil      DateTime?
+  lockedBy         String?
   executions       ScheduleExecution[]
   batchRetirements BatchRetirement[]
 
@@ -740,6 +769,10 @@ model ScheduleExecution {
   errorCategory String?
   retryCount    Int                @default(0)
   nextRetryDate DateTime?
+  /// Retry lease (#814): claimed atomically so a failed execution is retried
+  /// by exactly one runner instance.
+  lockedUntil   DateTime?
+  lockedBy      String?
   batchItems    BatchRetirement[]
 
   @@index([scheduleId])
@@ -1373,10 +1406,18 @@ model CreditTransfer {
   companyId       String
   projectId       String
   amount          Int
+  fromAddress     String?
+  toAddress       String?
   transactionHash String?
-  status          String // PENDING, CONFIRMED, FAILED
+  // SUBMITTED — accepted by the API, broadcast not yet acknowledged on-chain.
+  // PENDING    — broadcast to the network, awaiting confirmation.
+  // CONFIRMED / FAILED — terminal.
+  status          String
   errorMessage    String?
   initiatedAt     DateTime  @default(now())
+  // Moment the transaction was broadcast. Drives the elapsed-time and
+  // "stuck" indicators in the transfer UI (FE-069).
+  submittedAt     DateTime?
   confirmedAt     DateTime?
 
   @@index([purchaseId])
@@ -1391,7 +1432,10 @@ model ContractCall {
   methodName      String
   transactionHash String    @unique
   args            Json
-  status          String // PENDING, CONFIRMED, FAILED, DUPLICATE
+  // PENDING, CONFIRMED, FAILED, DUPLICATE, UNRESOLVED
+  // UNRESOLVED is terminal: the reconciliation sweep (#515) exhausted
+  // maxRetries without the RPC ever reporting a definitive outcome.
+  status          String
   result          Json?
   submittedAt     DateTime  @default(now())
   confirmedAt     DateTime?
@@ -1613,4 +1657,24 @@ model CbamQuarterlyReport {
   @@index([companyId])
   @@index([status])
   @@map("cbam_quarterly_reports")
+}
+
+model IdempotencyRecord {
+  id             String    @id @default(cuid())
+  key            String
+  companyId      String
+  company        Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  route          String
+  requestHash    String
+  status         String    @default("pending") // "pending", "completed", "failed"
+  responseStatus Int?
+  responseBody   Json?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+  expiresAt      DateTime
+
+  @@unique([companyId, key])
+  @@index([expiresAt])
+  @@index([companyId, status])
+  @@map("idempotency_records")
 }

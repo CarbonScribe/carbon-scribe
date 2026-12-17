@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../../shared/database/prisma.service';
 import { CacheService } from '../../cache/cache.service';
+import { CacheKeys } from '../../cache/cache-keys';
 import { AnalyticsService } from '../analytics.service';
 import {
   DashboardOverview,
@@ -19,13 +20,33 @@ export class DashboardService {
   ) {}
 
   /**
+   * Invalidate a company's cached dashboard overview (every cached period)
+   * and insights (#742), called by DashboardCacheInvalidationListener when a
+   * retirement, purchase or transfer confirmation changes that company's
+   * underlying data. The TTLs on getOverview/getInsights remain in place as
+   * a fallback in case an invalidation event is ever missed.
+   */
+  async invalidateCache(companyId: string): Promise<void> {
+    // Matches every role scope of this tenant only (#813).
+    await this.cache.delByPattern(
+      CacheKeys.tenantAllRolesPattern(companyId, 'dashboard:overview:*'),
+    );
+    await this.cache.delByPattern(
+      CacheKeys.tenantAllRolesPattern(companyId, 'dashboard:insights'),
+    );
+  }
+
+  /**
    * Get advanced dashboard overview
    */
   async getOverview(
     companyId: string,
     period: string = 'MONTHLY',
   ): Promise<DashboardOverview> {
-    const cacheKey = `dashboard:overview:${companyId}:${period}`;
+    const cacheKey = CacheKeys.tenant(
+      companyId,
+      `dashboard:overview:${period}`,
+    );
     const cached = await this.cache.get(cacheKey);
 
     if (cached && typeof cached === 'string') {
@@ -65,7 +86,7 @@ export class DashboardService {
    * Get dashboard insights and anomalies
    */
   async getInsights(companyId: string): Promise<DashboardInsights> {
-    const cacheKey = `dashboard:insights:${companyId}`;
+    const cacheKey = CacheKeys.tenant(companyId, `dashboard:insights`);
     const cached = await this.cache.get(cacheKey);
 
     if (cached && typeof cached === 'string') {

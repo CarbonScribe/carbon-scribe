@@ -22,9 +22,13 @@ import (
 	"carbon-scribe/project-portal/project-portal-backend/internal/health"
 	"carbon-scribe/project-portal/project-portal-backend/internal/integration"
 	integrationstellar "carbon-scribe/project-portal/project-portal-backend/internal/integration/stellar"
+	"carbon-scribe/project-portal/project-portal-backend/internal/middleware"
 	"carbon-scribe/project-portal/project-portal-backend/internal/monitoring"
+	"carbon-scribe/project-portal/project-portal-backend/internal/monitoring/analytics"
 	"carbon-scribe/project-portal/project-portal-backend/internal/notifications"
 	"carbon-scribe/project-portal/project-portal-backend/internal/notifications/channels"
+	notiftemplates "carbon-scribe/project-portal/project-portal-backend/internal/notifications/templates"
+	"carbon-scribe/project-portal/project-portal-backend/internal/observability"
 	"carbon-scribe/project-portal/project-portal-backend/internal/project"
 	"carbon-scribe/project-portal/project-portal-backend/internal/project/inventory"
 	"carbon-scribe/project-portal/project-portal-backend/internal/project/methodology"
@@ -35,13 +39,17 @@ import (
 	"carbon-scribe/project-portal/project-portal-backend/internal/settings"
 	"carbon-scribe/project-portal/project-portal-backend/pkg/aws"
 	"carbon-scribe/project-portal/project-portal-backend/pkg/elastic"
+	"carbon-scribe/project-portal/project-portal-backend/pkg/iot"
+	"carbon-scribe/project-portal/project-portal-backend/pkg/security"
 	"carbon-scribe/project-portal/project-portal-backend/pkg/storage"
 
 	api "carbon-scribe/project-portal/project-portal-backend/api/v1"
+	"carbon-scribe/project-portal/project-portal-backend/cmd/workers"
 	"carbon-scribe/project-portal/project-portal-backend/internal/project/validation"
 
 	"github.com/gin-gonic/gin"
 	"github.com/joho/godotenv"
+	otelgin "go.opentelemetry.io/contrib/instrumentation/github.com/gin-gonic/gin/otelgin"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -58,6 +66,33 @@ func main() {
 		log.Fatalf("❌ Failed to load configuration: %v", err)
 	}
 
+	// Fail fast if security-critical configuration is missing or still set to
+	// an insecure default. Development mode (SERVER_MODE=development/DEBUG=true)
+	// keeps the documented defaults for local convenience.
+	if err := cfg.Validate(); err != nil {
+		log.Fatalf("❌ Invalid configuration: %v", err)
+	}
+
+	// ============================================================================
+	// Initialize OpenTelemetry Tracing (issue #695)
+	// ============================================================================
+	// Configured as early as possible so every subsequent initialization step
+	// runs under a process with a real (or explicitly no-op) TracerProvider
+	// already installed, rather than the OTel API's silent default no-op.
+	otelCtx, otelCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	tracingShutdown, err := observability.InitFromEnv(otelCtx)
+	otelCancel()
+	if err != nil {
+		log.Fatalf("❌ Failed to initialize OpenTelemetry tracing: %v", err)
+	}
+	defer func() {
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutdownCancel()
+		if err := tracingShutdown(shutdownCtx); err != nil {
+			log.Printf("⚠️  Error shutting down OpenTelemetry tracer provider: %v", err)
+		}
+	}()
+
 	// Initialize database connection
 	db, err := initDatabase(cfg)
 	if err != nil {
@@ -67,7 +102,8 @@ func main() {
 
 	// --- Quality Scoring ---
 	qualityRepo := quality.NewRepository(db)
-	qualityService := quality.NewService(qualityRepo)
+	qualityMethodologyRepo := methodology.NewRepository(db)
+	qualityService := quality.NewService(qualityRepo, qualityMethodologyRepo)
 	qualityHandler := quality.NewHandler(qualityService)
 
 	// Run all migrations
@@ -99,6 +135,47 @@ func main() {
 	searchService := search.NewService(searchRepo)
 	searchHandler := search.NewHandler(searchService)
 
+	// Initialize Redis client and Rate Limiter
+	redisClient := middleware.NewRedisClient(
+		cfg.Redis.Host,
+		cfg.Redis.Port,
+		cfg.Redis.Password,
+		cfg.Redis.DB,
+	)
+	defer redisClient.Close()
+
+	// Probe Redis connectivity — fail open so the server still starts without Redis.
+	var rateLimiter *middleware.RateLimiter
+	redisCtx, redisCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer redisCancel()
+	if pingErr := redisClient.Ping(redisCtx).Err(); pingErr != nil {
+		log.Printf("⚠️  Redis unavailable (%v) — rate limiting is DISABLED", pingErr)
+	} else {
+		rateLimiter = middleware.NewRateLimiter(redisClient, cfg.RateLimit.IPWhitelist)
+		log.Println("✅ Redis connected — rate limiting enabled")
+	}
+
+	// ============================================================================
+	// Initialize SES Email Client (only if a sender address is configured)
+	// ============================================================================
+	var emailClient aws.EmailClient
+	if cfg.SES.FromAddress != "" {
+		sesClient, sesErr := aws.NewSESClient(aws.SESConfig{
+			Region:          cfg.AWS.Region,
+			AccessKeyID:     cfg.AWS.AccessKeyID,
+			SecretAccessKey: cfg.AWS.SecretAccessKey,
+			Endpoint:        cfg.AWS.Endpoint,
+			FromAddress:     cfg.SES.FromAddress,
+		})
+		if sesErr != nil {
+			log.Fatalf("❌ Failed to configure SES email client: %v", sesErr)
+		}
+		emailClient = sesClient
+		log.Printf("✅ SES email client initialized (from=%s)", cfg.SES.FromAddress)
+	} else {
+		log.Println("ℹ️  SES_FROM_ADDRESS not configured — transactional email is disabled")
+	}
+
 	// Parse JWT token expiries
 	accessTokenExpiry := parseDuration(cfg.Auth.JWTAccessTokenExpiry, 15*time.Minute)
 	refreshTokenExpiry := parseDuration(cfg.Auth.JWTRefreshTokenExpiry, 7*24*time.Hour)
@@ -107,7 +184,12 @@ func main() {
 	tokenManager := auth.NewTokenManager(cfg.Auth.JWTSecret, accessTokenExpiry, refreshTokenExpiry)
 	stellarAuth := auth.NewStellarAuthenticator(cfg.Auth.StellarNetworkPassphrase, 15*time.Minute)
 	authRepo := auth.NewRepository(db)
-	authService := auth.NewService(authRepo, tokenManager, stellarAuth, cfg.Auth.PasswordHashCost)
+	var authServiceOpts []auth.ServiceOption
+	authServiceOpts = append(authServiceOpts, auth.WithLockoutConfig(cfg.Auth.MaxLoginAttempts, cfg.Auth.LockoutDuration))
+	if emailClient != nil {
+		authServiceOpts = append(authServiceOpts, auth.WithEmailer(emailClient, cfg.Auth.EmailVerificationURL, cfg.Auth.PasswordResetURL))
+	}
+	authService := auth.NewService(authRepo, tokenManager, stellarAuth, cfg.Auth.PasswordHashCost, authServiceOpts...)
 	authHandler := auth.NewHandler(authService)
 
 	healthRepo := health.NewRepository(db)
@@ -128,9 +210,44 @@ func main() {
 	// --- Methodology Compliance Validator ---
 	methodologyValidator := validation.NewMethodologyValidator(methodologyCapClient)
 
+	// isProduction mirrors the release-mode signal used for gin.SetMode below:
+	// Debug is only true when explicitly enabled, so an unconfigured
+	// environment fails closed to the stricter production checks.
+	isProduction := !cfg.Debug
+	mintingContractClient, err := minting.NewContractClientFromEnv(isProduction, cfg.Soroban.RPCURL, cfg.Soroban.NetworkPassphrase)
+	if err != nil {
+		log.Fatalf("❌ Failed to configure carbon asset minting contract client: %v", err)
+	}
+
+	// Catches a mainnet RPC URL accidentally paired with the testnet
+	// passphrase, or vice versa (#794), before any mint is attempted.
+	// Skipped for the mock client (nothing real to query) — only ever
+	// reachable outside production anyway.
+	usingMockMintingClient := strings.EqualFold(strings.TrimSpace(os.Getenv(minting.MintingUseMockClientEnvVar)), "true")
+	if !usingMockMintingClient {
+		networkCheckCtx, networkCheckCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		netErr := minting.ValidateNetworkConfig(networkCheckCtx, cfg.Soroban.RPCURL, cfg.Soroban.NetworkPassphrase)
+		networkCheckCancel()
+		if netErr != nil {
+			log.Fatalf("❌ Soroban network configuration mismatch: %v", netErr)
+		}
+	}
+
 	mintingCapValidator := minting.NewCapValidator(methodologyCapService)
-	mintingService := minting.NewService(db, nil, mintingCapValidator)
-	mintingHandler := minting.NewHandler(mintingService)
+	mintingService := minting.NewService(db, mintingContractClient, mintingCapValidator, cfg.Soroban.NetworkPassphrase)
+
+	// Apply the configured minting retry policy (exponential backoff with
+	// jitter). NewService already resolves this from the environment; this
+	// makes the application config the single source of truth.
+	if configurable, ok := mintingService.(minting.RetryPolicyConfigurer); ok {
+		configurable.SetRetryPolicy(minting.RetryPolicy{
+			MaxAttempts:  cfg.Minting.MaxAttempts,
+			BaseBackoff:  cfg.Minting.BaseBackoff,
+			MaxBackoff:   cfg.Minting.MaxBackoff,
+			JitterFactor: cfg.Minting.JitterFactor,
+		})
+	}
+	mintingHandler := minting.NewHandler(mintingService).WithRateLimiter(rateLimiter)
 
 	projectService := project.NewService(projectRepo, methodologyService, mintingService, validation.Validator(methodologyValidator))
 	projectHandler := project.NewHandler(projectService)
@@ -180,8 +297,8 @@ func main() {
 	geospatialService := geospatial.NewService(geospatialRepo, db)
 	geospatialHandler := geospatial.NewHandler(geospatialService)
 	financingRepo := financing.NewRepository(db)
-	financingService := financing.NewService(financingRepo, methodologyService, methodologyCapService)
-	financingHandler := financing.NewHandler(financingService)
+	financingService := financing.NewService(financingRepo, methodologyService, methodologyCapService, authRepo, cfg.Soroban.RPCURL, cfg.Soroban.NetworkPassphrase)
+	financingHandler := financing.NewHandler(financingService).WithRateLimiter(rateLimiter).WithRateLimiter(rateLimiter)
 	settingsRepo := settings.NewRepository(db)
 	settingsService, err := settings.NewService(settingsRepo, settings.Config{
 		EncryptionKeyHex: cfg.Settings.EncryptionKeyHex,
@@ -231,6 +348,47 @@ func main() {
 
 	notificationsHandler := notifications.NewHandler(notificationsService)
 
+	// Managed notification templates (issue #689): a separate, versioned
+	// CRUD surface from notificationsService's own simpler Create/List
+	// templates above — see internal/notifications/templates/manager.go's
+	// doc comment for why the two aren't the same system. Shares the same
+	// Mongo connection/database, just a different collection.
+	notifTemplateManager := notiftemplates.NewTemplateManager(
+		notiftemplates.NewMongoRepository(notificationMongoClient.Database(cfg.Notifications.MongoDatabase)),
+	)
+	notifTemplatesHandler := notiftemplates.NewHandler(notifTemplateManager)
+
+	// ============================================================================
+	// Initialize Compliance Request Worker
+	// ============================================================================
+
+	workerCtx, workerCancel := context.WithCancel(context.Background())
+	defer workerCancel()
+
+	complianceWorker := workers.NewComplianceRequestWorker(complianceRepo, notificationsService, 5*time.Minute, log.Default())
+	go complianceWorker.Run(workerCtx)
+	log.Println("✅ Compliance request worker started")
+
+	// Encrypts IntegrationConnection.Credentials at rest (#795), reusing
+	// SETTINGS_ENCRYPTION_KEY_HEX rather than a second encryption key.
+	credentialsKeyring, err := integration.BuildCredentialsKeyring(
+		cfg.Settings.EncryptionKeyVersion,
+		cfg.Settings.EncryptionKeyHex,
+		cfg.Settings.PreviousEncryptionKeysHex,
+	)
+	if err != nil {
+		log.Fatalf("❌ Failed to initialize integration credentials encryption: %v", err)
+	}
+	webhookService := integration.NewService(integration.NewRepository(db), credentialsKeyring)
+	integrationHandler := integration.NewHandler(webhookService)
+	webhookWorker := workers.NewWebhookWorker(webhookService, time.Minute, log.Default())
+	go func() {
+		if err := webhookWorker.Run(workerCtx); err != nil && err != context.Canceled {
+			log.Printf("⚠️  Webhook delivery worker stopped: %v", err)
+		}
+	}()
+	log.Println("✅ Webhook delivery worker started")
+
 	// Initialize inventory service for on-chain credit querying
 	inventoryCacheTTL := parseDuration(cfg.Soroban.InventoryCacheTTL, 5*time.Minute)
 	inventoryRepo := inventory.NewRepository(db)
@@ -238,6 +396,34 @@ func main() {
 	inventoryService := inventory.NewService(inventoryRepo, sorobanClient, inventoryCacheTTL)
 	inventoryHandler := inventory.NewHandler(inventoryService)
 	log.Println("✅ Credit inventory service initialized")
+
+	// Periodically purge expired inventory credit cache rows so stale on-chain
+	// data never accumulates. Runs at the cache TTL cadence.
+	inventoryPurgeWorker := workers.NewInventoryCachePurgeWorker(inventoryRepo, inventoryCacheTTL, log.Default())
+	go func() {
+		if err := inventoryPurgeWorker.Run(workerCtx); err != nil && err != context.Canceled {
+			log.Printf("⚠️  Inventory cache purge worker stopped: %v", err)
+		}
+	}()
+	log.Println("✅ Inventory cache purge worker started")
+
+	// Daily data cleanup worker (issue #691): verifies completed deletions,
+	// purges expired export files, releases expired legal holds, removes
+	// orphaned retention schedules, and removes stale API keys. exportS3Client
+	// is nil when S3 init failed above — purgeExpiredExports skips that one
+	// step rather than attempting and failing it, every other responsibility
+	// still runs.
+	var exportS3Client workers.ExportFileDeleter
+	if s3Client != nil {
+		exportS3Client = s3Client
+	}
+	cleanupWorker := workers.NewCleanupWorker(complianceRepo, settingsRepo, exportS3Client, workers.DefaultCleanupInterval, log.Default())
+	go func() {
+		if err := cleanupWorker.Run(workerCtx); err != nil && err != context.Canceled {
+			log.Printf("⚠️  Data cleanup worker stopped: %v", err)
+		}
+	}()
+	log.Println("✅ Data cleanup worker started")
 
 	// ============================================================================
 	// Initialize Monitoring Service
@@ -251,8 +437,84 @@ func main() {
 
 	monitoringRepo := monitoring.NewPostgresRepository(sqlDB)
 	monitoringService := monitoring.NewService(monitoringRepo)
-	monitoringHandler := api.NewMonitoringHandler(monitoringService)
+
+	// Performance analytics benchmarks stored monitoring data against the SLA
+	// thresholds in configuration and is exposed at
+	// GET /api/v1/monitoring/analytics/performance.
+	performanceAnalytics := analytics.NewPerformanceService(
+		monitoringRepo,
+		monitoringRepo,
+		analytics.SLAThresholds{
+			LatencyP50Ms:        cfg.Monitoring.SLA.LatencyP50Ms,
+			LatencyP95Ms:        cfg.Monitoring.SLA.LatencyP95Ms,
+			LatencyP99Ms:        cfg.Monitoring.SLA.LatencyP99Ms,
+			MaxErrorRate:        cfg.Monitoring.SLA.MaxErrorRate,
+			MinUptime:           cfg.Monitoring.SLA.MinUptime,
+			LatencyMetricName:   cfg.Monitoring.SLA.LatencyMetricName,
+			ErrorRateMetricName: cfg.Monitoring.SLA.ErrorRateMetricName,
+		},
+	)
+
+	// Trends analytics buckets stored monitoring data daily/weekly over a
+	// 7d/30d/90d window and reports percentage change bucket-over-bucket, at
+	// GET /api/v1/monitoring/analytics/trends.
+	trendsAnalytics := analytics.NewTrendsService(monitoringRepo, monitoringRepo)
+
+	monitoringHandler := api.NewMonitoringHandler(monitoringService).
+		WithPerformanceAnalytics(performanceAnalytics).
+		WithTrendsAnalytics(trendsAnalytics)
 	log.Println("✅ Monitoring service initialized")
+
+	// ============================================================================
+	// Initialize MQTT IoT Telemetry Client (only if a broker is configured)
+	// ============================================================================
+	var mqttClient *iot.Client
+	if cfg.MQTT.BrokerURL != "" {
+		mqttClient = iot.NewClient(iot.Config{
+			BrokerURL:             cfg.MQTT.BrokerURL,
+			ClientID:              cfg.MQTT.ClientID,
+			Username:              cfg.MQTT.Username,
+			Password:              cfg.MQTT.Password,
+			TLSCACertFile:         cfg.MQTT.TLSCACertFile,
+			TLSCertFile:           cfg.MQTT.TLSCertFile,
+			TLSKeyFile:            cfg.MQTT.TLSKeyFile,
+			TLSInsecureSkipVerify: cfg.MQTT.TLSInsecureSkipVerify,
+			QoS:                   byte(cfg.MQTT.QoS),
+			QueueSize:             cfg.MQTT.QueueSize,
+			Workers:               cfg.MQTT.Workers,
+		}, monitoringService, log.New(log.Writer(), "[mqtt] ", log.LstdFlags))
+
+		health.RegisterComponentStatusProvider("mqtt", func() health.ComponentStatus {
+			status := mqttClient.Status()
+			componentStatus := "up"
+			if !status.Connected {
+				componentStatus = "down"
+			}
+			return health.ComponentStatus{
+				Status:        componentStatus,
+				Details:       status.LastError,
+				LastCheckTime: time.Now(),
+				Metadata: map[string]any{
+					"broker_url":         status.BrokerURL,
+					"messages_received":  status.MessagesReceived,
+					"messages_dropped":   status.MessagesDropped,
+					"queue_depth":        status.QueueDepth,
+					"queue_capacity":     status.QueueCapacity,
+					"last_connected_at":  status.LastConnectedAt,
+					"last_disconnect_at": status.LastDisconnectAt,
+				},
+			}
+		})
+
+		if err := mqttClient.Start(context.Background()); err != nil {
+			log.Printf("⚠️  MQTT client failed to start (%v) — IoT telemetry via MQTT will be unavailable", err)
+			mqttClient = nil
+		} else {
+			log.Printf("✅ MQTT client started, connecting to %s", cfg.MQTT.BrokerURL)
+		}
+	} else {
+		log.Println("ℹ️  MQTT_BROKER_URL not configured — MQTT IoT telemetry client disabled")
+	}
 
 	// Setup Gin
 	if !cfg.Debug {
@@ -261,19 +523,26 @@ func main() {
 
 	router := gin.Default()
 
-	// Add CORS middleware
-	router.Use(corsMiddleware())
+	// Enforce a maximum request body size on every route (#797), registered
+	// right after the router is created so no other middleware ever gets a
+	// chance to buffer an oversized body first. MaxMultipartMemory is set to
+	// match the upload limit below so multipart form parsing can't exceed it
+	// either.
+	router.Use(security.BodyLimit(cfg.MaxRequestBodyBytes))
+	router.MaxMultipartMemory = cfg.Storage.MaxUploadSizeMB << 20
+
+	// Create a root span for every HTTP request (issue #695). Registered
+	// before CORS/auth/everything else so its span wraps the full request,
+	// including time spent in later middleware.
+	router.Use(otelgin.Middleware(observability.DefaultServiceName))
+
+	// Add CORS middleware (#798): the allowed origins are parsed, trimmed
+	// and validated once at startup by config.Load, and config.Validate
+	// refuses to boot in production if the list is empty or contains "*".
+	router.Use(security.CORS(cfg.CORS.AllowedOrigins))
 
 	// Health check endpoint
-	router.GET("/health", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{
-			"status":    "healthy",
-			"service":   "carbon-scribe-project-portal",
-			"timestamp": time.Now().Format(time.RFC3339),
-			"version":   "1.0.0",
-			"modules":   []string{"auth", "collaboration", "documents", "integration", "reports", "search", "geospatial", "settings", "financing", "inventory", "notifications", "monitoring"},
-		})
-	})
+	router.GET("/health", HealthHandler(db, esClient, notificationMongoClient))
 
 	// Root API route
 	router.GET("/", func(c *gin.Context) {
@@ -304,10 +573,15 @@ func main() {
 	{
 		// Register auth routes under v1
 		authGroup := v1.Group("/auth")
-		auth.RegisterAuthRoutes(authGroup, authHandler, tokenManager)
+		auth.RegisterAuthRoutes(authGroup, authHandler, tokenManager, rateLimiter)
 
 		// Register all project and quality routes (no duplicates)
 		project.RegisterRoutes(router, projectHandler, qualityHandler)
+
+		// Register integration connection/webhook routes (#797, #795) —
+		// previously constructed (webhookService/integrationHandler above)
+		// but never actually wired into the router.
+		integration.RegisterRoutes(router, integrationHandler, cfg.MaxWebhookBodyBytes)
 
 		// Register methodology validation endpoints
 		validation.RegisterValidationRoutes(v1, methodologyValidator)
@@ -326,7 +600,7 @@ func main() {
 
 		// Register document management routes (only if S3 is available)
 		if docsHandler != nil {
-			documents.RegisterRoutes(v1, docsHandler)
+			documents.RegisterRoutes(v1, docsHandler, cfg.Storage.MaxUploadSizeMB<<20)
 		}
 		// Register compliance routes under v1
 		complianceHandler.RegisterRoutes(v1)
@@ -342,6 +616,14 @@ func main() {
 		// Register notifications routes under v1
 		notifications.RegisterRoutes(v1, notificationsHandler, tokenManager)
 
+		// Register managed notification-template CRUD under v1, admin-gated
+		// (issue #689) — a distinct path from notifications' own
+		// /notifications/templates, so the two template systems can never
+		// be confused with one another.
+		notifTemplatesGroup := v1.Group("/notification-templates")
+		notifTemplatesGroup.Use(auth.AuthMiddleware(tokenManager))
+		notiftemplates.RegisterRoutes(notifTemplatesGroup, notifTemplatesHandler, auth.RequireRole("admin"))
+
 		// Register financing routes under v1
 		financingHandler.RegisterRoutes(v1)
 		mintingHandler.RegisterRoutes(v1)
@@ -350,6 +632,13 @@ func main() {
 		// Register Monitoring Routes under v1
 		// ============================================================================
 		api.RegisterMonitoringRoutes(v1, monitoringHandler)
+
+		// Register the SES bounce/complaint SNS webhook under v1. Registered
+		// unconditionally (independent of emailClient) since SNS can still
+		// deliver events for mail sent before SES was reconfigured, and the
+		// endpoint itself does no harm sitting idle.
+		sesWebhookHandler := api.NewSESWebhookHandler(aws.SESWebhookHandlers{})
+		api.RegisterSESWebhookRoutes(v1, sesWebhookHandler)
 
 		// Ping endpoint for testing
 		v1.GET("/ping", func(c *gin.Context) {
@@ -406,6 +695,10 @@ func main() {
 	// Attempt graceful shutdown
 	if err := server.Shutdown(ctx); err != nil {
 		log.Fatalf("❌ Server forced to shutdown: %v", err)
+	}
+
+	if mqttClient != nil {
+		mqttClient.Stop(ctx)
 	}
 
 	fmt.Println("✅ Server exited gracefully")
@@ -478,6 +771,8 @@ func runAllMigrations(db *gorm.DB) error {
 		&collaboration.Comment{},
 		&collaboration.Task{},
 		&collaboration.SharedResource{},
+		&collaboration.TaskDependency{},
+		&collaboration.ResourceBooking{},
 
 		// Health models
 		&health.SystemMetric{},
@@ -656,43 +951,6 @@ func runGeospatialDDL(db *gorm.DB) error {
 		}
 	}
 	return nil
-}
-
-// corsMiddleware adds CORS headers
-func corsMiddleware() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		allowedOrigins := os.Getenv("CORS_ALLOWED_ORIGINS")
-		if allowedOrigins == "" {
-			allowedOrigins = "*"
-		}
-
-		origin := c.Request.Header.Get("Origin")
-		allowOrigin := "*"
-		if allowedOrigins != "*" {
-			for _, o := range strings.Split(allowedOrigins, ",") {
-				if o == origin {
-					allowOrigin = origin
-					break
-				}
-			}
-			// If not matching, fallback to the first origin so the header is always valid
-			if allowOrigin == "*" {
-				allowOrigin = strings.Split(allowedOrigins, ",")[0]
-			}
-		}
-
-		c.Writer.Header().Set("Access-Control-Allow-Origin", allowOrigin)
-		c.Writer.Header().Set("Access-Control-Allow-Credentials", "true")
-		c.Writer.Header().Set("Access-Control-Allow-Headers", "Content-Type, Content-Length, Accept-Encoding, X-CSRF-Token, Authorization, accept, origin, Cache-Control, X-Requested-With, X-User-ID")
-		c.Writer.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS, GET, PUT, DELETE, PATCH")
-
-		if c.Request.Method == "OPTIONS" {
-			c.AbortWithStatus(http.StatusNoContent)
-			return
-		}
-
-		c.Next()
-	}
 }
 
 // parseDuration parses a duration string (e.g., "24h", "30m", "15s")

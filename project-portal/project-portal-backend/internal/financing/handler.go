@@ -1,10 +1,15 @@
 package financing
 
 import (
+	"errors"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
+	"time"
+
+	"carbon-scribe/project-portal/project-portal-backend/internal/financing/tokenization"
+	"carbon-scribe/project-portal/project-portal-backend/internal/middleware"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -12,10 +17,16 @@ import (
 
 type Handler struct {
 	service Service
+	rl      *middleware.RateLimiter
 }
 
 func NewHandler(service Service) *Handler {
 	return &Handler{service: service}
+}
+
+// WithRateLimiter returns a new Handler with the supplied RateLimiter attached.
+func (h *Handler) WithRateLimiter(rl *middleware.RateLimiter) *Handler {
+	return &Handler{service: h.service, rl: rl}
 }
 
 func (h *Handler) RegisterRoutes(v1 *gin.RouterGroup) {
@@ -28,9 +39,24 @@ func (h *Handler) RegisterRoutes(v1 *gin.RouterGroup) {
 		financing.GET("/credits/:id/status", requirePermission("financing:read"), h.creditStatus)
 		financing.POST("/credits/forward-sale", requirePermission("financing:sell"), h.createForwardSale)
 		financing.GET("/pricing/quote", requirePermission("financing:read"), h.getPriceQuote)
-		financing.POST("/payments/initiate", requirePermission("financing:pay"), h.initiatePayment)
+
+		// initiate-payment: 5 requests per minute per user/IP
+		if h.rl != nil {
+			paymentLimit := h.rl.LimitWithGraduatedCooldown(middleware.RouteConfig{
+				MaxRequests: 5,
+				Window:      1 * time.Minute,
+				KeyPrefix:   "rl:financing:payment",
+			}, 3, 60)
+			financing.POST("/payments/initiate", requirePermission("financing:pay"), paymentLimit, h.initiatePayment)
+		} else {
+			financing.POST("/payments/initiate", requirePermission("financing:pay"), h.initiatePayment)
+		}
+
+		financing.POST("/trustlines", requirePermission("financing:pay"), h.buildTrustlineTransaction)
+
 		financing.POST("/payouts/distribute", requirePermission("financing:distribute"), h.distributeRevenue)
 		financing.GET("/payouts/:id", requirePermission("financing:read"), h.getPayoutStatus)
+		financing.POST("/payouts/:id/retry", requirePermission("financing:distribute"), h.retryDistributionPayout)
 	}
 
 	// Traceability and Methodology routes (registered on v1 for specific structure)
@@ -167,6 +193,10 @@ func (h *Handler) mintCredits(c *gin.Context) {
 	}
 	credit, err := h.service.MintCredits(c.Request.Context(), req)
 	if err != nil {
+		if errors.Is(err, tokenization.ErrTrustlineMissing) {
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error(), "reason": "trustline_missing"})
+			return
+		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -277,6 +307,24 @@ func (h *Handler) initiatePayment(c *gin.Context) {
 	c.JSON(http.StatusCreated, payment)
 }
 
+func (h *Handler) buildTrustlineTransaction(c *gin.Context) {
+	var req TrustlineSetupRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	resp, err := h.service.BuildTrustlineTransaction(c.Request.Context(), req)
+	if err != nil {
+		if errors.Is(err, tokenization.ErrBuyerAccountNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, resp)
+}
+
 func (h *Handler) distributeRevenue(c *gin.Context) {
 	var req DistributeRevenueRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -299,6 +347,19 @@ func (h *Handler) getPayoutStatus(c *gin.Context) {
 	payout, err := h.service.GetPayoutStatus(c.Request.Context(), payoutID)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, payout)
+}
+
+func (h *Handler) retryDistributionPayout(c *gin.Context) {
+	payoutID, ok := parseUUIDParam(c, "id")
+	if !ok {
+		return
+	}
+	payout, err := h.service.RetryDistributionPayout(c.Request.Context(), payoutID)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 	c.JSON(http.StatusOK, payout)

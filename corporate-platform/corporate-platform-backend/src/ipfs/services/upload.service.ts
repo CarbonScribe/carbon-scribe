@@ -14,7 +14,11 @@ import {
   DocumentStorageClass,
 } from '../upload-policy.constants';
 import { RetrievalService } from './retrieval.service';
+import { IpfsMetricsService } from '../metrics/ipfs-metrics.service';
 import * as NodeClam from 'clamscan';
+
+export const DEFAULT_PAGE_LIMIT = 20;
+export const MAX_PAGE_LIMIT = 100;
 
 @Injectable()
 export class UploadService {
@@ -25,6 +29,7 @@ export class UploadService {
     private readonly prisma: PrismaService,
     @Inject(IPFS_PROVIDER) private readonly provider: IIpfsProvider,
     private readonly retrieval: RetrievalService,
+    private readonly metrics: IpfsMetricsService,
   ) {}
 
   private async computeSha256(file: any): Promise<string> {
@@ -144,10 +149,12 @@ export class UploadService {
 
     try {
       // Use provider abstraction (#340)
-      const cid = await this.provider.pinFile(ipfsFile, {
-        ...metadata,
-        storageClass,
-      });
+      const cid = await this.metrics.timeOperation('upload', () =>
+        this.provider.pinFile(ipfsFile, {
+          ...metadata,
+          storageClass,
+        }),
+      );
 
       const verification = await this.retrieval.verifyPin(cid);
       if (!verification.verified) {
@@ -188,6 +195,12 @@ export class UploadService {
         `${this.provider.providerName} upload failed`,
         err?.message || err,
       );
+      this.metrics.recordFailure(
+        'upload',
+        err?.message?.includes('Pin verification failed')
+          ? 'pin-verification-failed'
+          : 'exception',
+      );
       // Transaction rollback: never persist a mock CID on failure.
       // Callers must handle the thrown error and prevent database writes.
       throw new Error(
@@ -207,10 +220,49 @@ export class UploadService {
     );
   }
 
-  async listDocuments(companyId?: string) {
-    return this.prisma.ipfsDocument.findMany({
-      where: companyId ? { companyId } : {},
-    });
+  async listDocuments(
+    companyId?: string,
+    pagination?: { page?: number; limit?: number },
+  ) {
+    const page =
+      pagination?.page && pagination.page > 0 ? Math.floor(pagination.page) : 1;
+
+    let limit =
+      pagination?.limit !== undefined
+        ? Math.floor(pagination.limit)
+        : DEFAULT_PAGE_LIMIT;
+
+    if (limit <= 0) {
+      limit = DEFAULT_PAGE_LIMIT;
+    } else if (limit > MAX_PAGE_LIMIT) {
+      limit = MAX_PAGE_LIMIT;
+    }
+
+    const skip = (page - 1) * limit;
+    const take = limit;
+    const where = companyId ? { companyId } : {};
+
+    const [documents, total] = await Promise.all([
+      this.prisma.ipfsDocument.findMany({
+        where,
+        skip,
+        take,
+        orderBy: { createdAt: 'desc' },
+      }),
+      this.prisma.ipfsDocument.count({ where }),
+    ]);
+
+    const totalPages = Math.ceil(total / limit);
+    const hasMore = page < totalPages;
+
+    return {
+      documents,
+      total,
+      page,
+      limit,
+      totalPages,
+      hasMore,
+    };
   }
 
   async getByReference(referenceId: string) {

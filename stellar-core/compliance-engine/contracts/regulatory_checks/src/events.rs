@@ -1,5 +1,5 @@
-use crate::{OperationType, JurisdictionRule};
-use soroban_sdk::{contractevent, Address, Bytes, Env, String};
+use crate::storage::{JurisdictionRule, OperationType};
+use soroban_sdk::{contractevent, Address, Bytes, BytesN, Env, String};
 
 /// A deterministic hash of a JurisdictionRule used for change detection.
 /// Computed by concatenating all rule fields into a canonical byte representation.
@@ -25,6 +25,11 @@ pub fn compute_rule_hash(env: &Env, rule: &JurisdictionRule) -> Bytes {
     let allowed_byte: u8 = if rule.is_allowed { 1 } else { 0 };
     bytes.push_back(allowed_byte);
 
+    // Append priority, so a change that only reorders precedence still
+    // produces a different hash and is visible in the RuleUpdated event.
+    let priority_bytes = Bytes::from_array(env, &rule.priority.to_be_bytes());
+    bytes.append(&priority_bytes);
+
     // Append required_authority if present — use a marker byte plus clone marker
     if rule.required_authority.is_some() {
         bytes.push_back(1u8);
@@ -45,6 +50,22 @@ fn append_string(env: &Env, bytes: &mut Bytes, s: &String) {
     bytes.append(&str_bytes);
     // Null terminator
     bytes.push_back(0u8);
+}
+
+/// Event emitted when contract is successfully initialized
+#[contractevent]
+pub struct Initialized {
+    pub admin: Address,
+    pub governance: Address,
+    pub carbon_asset_contract: Address,
+    pub timestamp: u64,
+}
+
+/// Event emitted when an unauthorized or blocked re-initialization is attempted
+#[contractevent]
+pub struct ReinitializationAttempted {
+    pub attempted_by: Address,
+    pub timestamp: u64,
 }
 
 /// Event emitted when a new regulatory rule is added
@@ -77,6 +98,31 @@ pub struct RuleDeactivated {
     pub rule_id: String,
     pub deactivated_by: Address,
     pub timestamp: u64,
+}
+
+/// Emit an Initialized event
+pub fn emit_initialized_event(
+    env: &Env,
+    admin: Address,
+    governance: Address,
+    carbon_asset_contract: Address,
+) {
+    Initialized {
+        admin,
+        governance,
+        carbon_asset_contract,
+        timestamp: env.ledger().timestamp(),
+    }
+    .publish(env);
+}
+
+/// Emit a ReinitializationAttempted event
+pub fn emit_reinitialization_attempted_event(env: &Env, attempted_by: Address) {
+    ReinitializationAttempted {
+        attempted_by,
+        timestamp: env.ledger().timestamp(),
+    }
+    .publish(env);
 }
 
 /// Emit a RuleAdded event
@@ -124,14 +170,52 @@ pub fn emit_rule_updated_event(
 }
 
 /// Emit a RuleDeactivated event
-pub fn emit_rule_deactivated_event(
-    env: &Env,
-    rule_id: String,
-    deactivated_by: Address,
-) {
+pub fn emit_rule_deactivated_event(env: &Env, rule_id: String, deactivated_by: Address) {
     RuleDeactivated {
         rule_id,
         deactivated_by,
+        timestamp: env.ledger().timestamp(),
+    }
+    .publish(env);
+}
+
+/// Event emitted when a new pending approval is created (#819).
+///
+/// Published under the `appr_new` topic with the derived key and every input
+/// that went into it, so off-chain monitors can independently recompute the
+/// key and detect tampering or unexpected approval requests.
+#[contractevent(topics = ["appr_new"])]
+pub struct ApprovalCreated {
+    pub approval_key: BytesN<32>,
+    pub requester: Address,
+    pub token_id: u32,
+    pub source: Address,
+    pub destination: Address,
+    pub operation: OperationType,
+    pub nonce: u64,
+    pub timestamp: u64,
+}
+
+/// Emit an ApprovalCreated (`appr_new`) event
+#[allow(clippy::too_many_arguments)]
+pub fn emit_approval_created_event(
+    env: &Env,
+    approval_key: BytesN<32>,
+    requester: Address,
+    token_id: u32,
+    source: Address,
+    destination: Address,
+    operation: OperationType,
+    nonce: u64,
+) {
+    ApprovalCreated {
+        approval_key,
+        requester,
+        token_id,
+        source,
+        destination,
+        operation,
+        nonce,
         timestamp: env.ledger().timestamp(),
     }
     .publish(env);

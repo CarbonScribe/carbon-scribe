@@ -1,89 +1,45 @@
 #![no_std]
-use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, Address, BytesN, Env, String, Vec,
-};
+use soroban_sdk::{contract, contractimpl, xdr::ToXdr, Address, Bytes, BytesN, Env, String, Vec};
 
+mod errors;
 mod events;
+mod storage;
+
+#[cfg(test)]
 mod test;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[contracttype]
-pub enum OperationType {
-    TRANSFER,
-    RETIREMENT,
-}
+pub use errors::ContractError;
+pub use storage::{DataKey, JurisdictionRule, OperationType, PendingApproval, ValidationResult};
 
-#[derive(Clone)]
-#[contracttype]
-pub struct JurisdictionRule {
-    pub rule_id: String,
-    pub description: String,
-    pub source_jur: String,
-    pub dest_jur: String,
-    pub host_jur: String,
-    pub operation: OperationType,
-    pub is_allowed: bool,
-    pub required_authority: Option<Address>,
-}
-
-#[derive(Clone)]
-#[contracttype]
-pub struct ValidationResult {
-    pub is_compliant: bool,
-    pub rule_id: Option<String>,
-    pub requires_authorization: bool,
-    pub authority_address: Option<Address>,
-    pub error_message: Option<String>,
-}
-
-#[derive(Clone)]
-#[contracttype]
-pub struct PendingApproval {
-    pub token_id: u32,
-    pub source: Address,
-    pub destination: Address,
-    pub operation: OperationType,
-    pub timestamp: u64,
-    pub approved: bool,
-}
-
-#[derive(Clone)]
-#[contracttype]
-pub enum DataKey {
-    Admin,
-    Governance,
-    CarbonAssetContract,
-    Rule(String),
-    ActiveRuleIds,
-    AddressJurisdiction(Address),
-    PendingApproval(BytesN<32>),
-}
-
-#[derive(Debug, Clone, Copy)]
-#[contracterror]
-pub enum ContractError {
-    NotAuthorized = 1,
-    RuleNotFound = 2,
-    RuleAlreadyExists = 3,
-    JurisdictionNotSet = 4,
-    InvalidApprovalKey = 5,
-    ApprovalExpired = 6,
-    NoMatchingRule = 7,
-    RuleConflict = 8, // New error for logical duplicate/conflict
-}
+/// Default window, in seconds, during which a pending approval can be
+/// approved and, once approved, remains valid (7 days). The admin can
+/// override it with `set_approval_validity`.
+pub const APPROVAL_VALIDITY_SECS: u64 = 7 * 24 * 60 * 60;
 
 #[contract]
 pub struct RegulatoryCheck;
 
 #[contractimpl]
 impl RegulatoryCheck {
-    /// Initialize the contract
+    /// Returns true if the contract has been initialized.
+    pub fn is_initialized(env: Env) -> bool {
+        env.storage().instance().has(&DataKey::Admin)
+    }
+
+    /// One-time initialization of the contract.
+    /// Sets admin, governance, carbon_asset_contract, and active rules storage.
+    /// Returns ContractError::AlreadyInitialized if called more than once.
     pub fn initialize(
         env: Env,
         admin: Address,
         governance: Address,
         carbon_asset_contract: Address,
-    ) {
+    ) -> Result<(), ContractError> {
+        if Self::is_initialized(env.clone()) {
+            events::emit_reinitialization_attempted_event(&env, admin);
+            return Err(ContractError::AlreadyInitialized);
+        }
+
         admin.require_auth();
 
         env.storage().instance().set(&DataKey::Admin, &admin);
@@ -99,6 +55,10 @@ impl RegulatoryCheck {
         env.storage()
             .instance()
             .set(&DataKey::ActiveRuleIds, &active_rules);
+
+        events::emit_initialized_event(&env, admin, governance, carbon_asset_contract);
+
+        Ok(())
     }
 
     // ========================================================================
@@ -110,16 +70,21 @@ impl RegulatoryCheck {
     pub fn add_rule(
         env: Env,
         caller: Address,
-        rule: JurisdictionRule,
+        mut rule: JurisdictionRule,
     ) -> Result<(), ContractError> {
         caller.require_auth();
 
-        let governance: Address = env.storage().instance().get(&DataKey::Governance).unwrap();
+        let governance: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Governance)
+            .ok_or(ContractError::NotInitialized)?;
 
         if caller != governance {
             return Err(ContractError::NotAuthorized);
         }
 
+        Self::validate_rule_schema(&env, &mut rule)?;
         let rule_key = DataKey::Rule(rule.rule_id.clone());
 
         // Check if rule_id already exists
@@ -133,21 +98,32 @@ impl RegulatoryCheck {
             .instance()
             .get(&DataKey::ActiveRuleIds)
             .unwrap_or(Vec::new(&env));
-        for i in 0..active_rules.len() {
-            let rid = active_rules.get(i).unwrap();
+        for rid in active_rules.iter() {
             let existing_key = DataKey::Rule(rid.clone());
             if let Some(existing_rule) = env
                 .storage()
                 .persistent()
                 .get::<DataKey, JurisdictionRule>(&existing_key)
             {
-                if Self::rules_conflict(&rule, &existing_rule) {
-                    // Compose a clear error message (not possible to return string in ContractError, so log it)
-                    soroban_sdk::log!(&env, "Rule conflict: attempted to add rule {:?} which conflicts with existing rule {:?}", rule, existing_rule);
+                if Self::rules_conflict(&env, &rule, &existing_rule) {
+                    soroban_sdk::log!(
+                        &env,
+                        "Rule conflict: attempted to add rule {:?} which conflicts with existing rule {:?}",
+                        rule,
+                        existing_rule
+                    );
                     return Err(ContractError::RuleConflict);
                 }
             }
         }
+
+        // Version numbering is contract-controlled: a brand-new rule always
+        // starts at version 1, regardless of whatever value the caller put
+        // in `rule.version`.
+        rule.version = 1;
+        env.storage()
+            .persistent()
+            .set(&DataKey::RuleVersion(rule.rule_id.clone()), &1u32);
 
         // Store the rule
         env.storage().persistent().set(&rule_key, &rule);
@@ -180,11 +156,13 @@ impl RegulatoryCheck {
     }
 
     /// Returns true if two rules are logically equivalent or would cause enforcement ambiguity.
-    fn rules_conflict(a: &JurisdictionRule, b: &JurisdictionRule) -> bool {
-        // Consider rules conflicting if all key parameters match (except rule_id/description)
-        a.source_jur == b.source_jur
-            && a.dest_jur == b.dest_jur
-            && a.host_jur == b.host_jur
+    fn rules_conflict(env: &Env, a: &JurisdictionRule, b: &JurisdictionRule) -> bool {
+        Self::normalize_jurisdiction(env, &a.source_jur)
+            == Self::normalize_jurisdiction(env, &b.source_jur)
+            && Self::normalize_jurisdiction(env, &a.dest_jur)
+                == Self::normalize_jurisdiction(env, &b.dest_jur)
+            && Self::normalize_jurisdiction(env, &a.host_jur)
+                == Self::normalize_jurisdiction(env, &b.host_jur)
             && a.operation == b.operation
             && a.is_allowed == b.is_allowed
             && a.required_authority == b.required_authority
@@ -195,16 +173,21 @@ impl RegulatoryCheck {
     pub fn update_rule(
         env: Env,
         caller: Address,
-        rule: JurisdictionRule,
+        mut rule: JurisdictionRule,
     ) -> Result<(), ContractError> {
         caller.require_auth();
 
-        let governance: Address = env.storage().instance().get(&DataKey::Governance).unwrap();
+        let governance: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Governance)
+            .ok_or(ContractError::NotInitialized)?;
 
         if caller != governance {
             return Err(ContractError::NotAuthorized);
         }
 
+        Self::validate_rule_schema(&env, &mut rule)?;
         let rule_key = DataKey::Rule(rule.rule_id.clone());
 
         // Retrieve the old rule before updating
@@ -214,8 +197,58 @@ impl RegulatoryCheck {
             .get(&rule_key)
             .ok_or(ContractError::RuleNotFound)?;
 
+        // Check for logical duplicate/conflict against other *active* rules
+        // (excluding this rule's own current entry — updating a rule to its
+        // own unchanged content, or to a new state that just happens to
+        // resemble its own prior content, is not a conflict).
+        let active_rules: Vec<String> = env
+            .storage()
+            .instance()
+            .get(&DataKey::ActiveRuleIds)
+            .unwrap_or(Vec::new(&env));
+        for rid in active_rules.iter() {
+            if rid == rule.rule_id {
+                continue;
+            }
+            let existing_key = DataKey::Rule(rid.clone());
+            if let Some(existing_rule) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, JurisdictionRule>(&existing_key)
+            {
+                if Self::rules_conflict(&env, &rule, &existing_rule) {
+                    soroban_sdk::log!(
+                        &env,
+                        "Rule conflict: attempted to update rule {:?} into a state that conflicts with existing rule {:?}",
+                        rule,
+                        existing_rule
+                    );
+                    return Err(ContractError::RuleConflict);
+                }
+            }
+        }
+
         // Compute hashes for change detection before overwriting
         let old_rule_hash = events::compute_rule_hash(&env, &old_rule);
+
+        // Archive the pre-update content under its own version number
+        // (#565) — the prior content is retained on-chain, not only its
+        // hash in the emitted event, so it remains queryable via
+        // get_rule_history/get_rule_at_version for audit/legal traceability.
+        env.storage().persistent().set(
+            &DataKey::RuleHistory(rule.rule_id.clone(), old_rule.version),
+            &old_rule,
+        );
+
+        // Version numbering is contract-controlled: always the prior
+        // version + 1, regardless of whatever value the caller put in
+        // `rule.version`.
+        let new_version = old_rule.version + 1;
+        rule.version = new_version;
+        env.storage()
+            .persistent()
+            .set(&DataKey::RuleVersion(rule.rule_id.clone()), &new_version);
+
         let new_rule_hash = events::compute_rule_hash(&env, &rule);
 
         // Store the updated rule
@@ -242,7 +275,11 @@ impl RegulatoryCheck {
     ) -> Result<(), ContractError> {
         caller.require_auth();
 
-        let governance: Address = env.storage().instance().get(&DataKey::Governance).unwrap();
+        let governance: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Governance)
+            .ok_or(ContractError::NotInitialized)?;
 
         if caller != governance {
             return Err(ContractError::NotAuthorized);
@@ -250,9 +287,22 @@ impl RegulatoryCheck {
 
         let rule_key = DataKey::Rule(rule_id.clone());
 
-        if !env.storage().persistent().has(&rule_key) {
-            return Err(ContractError::RuleNotFound);
-        }
+        let current_rule: JurisdictionRule = env
+            .storage()
+            .persistent()
+            .get(&rule_key)
+            .ok_or(ContractError::RuleNotFound)?;
+
+        // Archive the final content instead of erasing it (#565) — the rule
+        // is no longer active/enforceable, but its content remains
+        // queryable via get_rule_history/get_rule_at_version.
+        // DataKey::RuleVersion(rule_id) is deliberately left in place (not
+        // removed alongside rule_key) so that lookup keeps working after
+        // deactivation.
+        env.storage().persistent().set(
+            &DataKey::RuleHistory(rule_id.clone(), current_rule.version),
+            &current_rule,
+        );
 
         // Remove the rule
         env.storage().persistent().remove(&rule_key);
@@ -262,11 +312,10 @@ impl RegulatoryCheck {
             .storage()
             .instance()
             .get(&DataKey::ActiveRuleIds)
-            .unwrap();
+            .unwrap_or(Vec::new(&env));
 
         let mut new_rules = Vec::new(&env);
-        for i in 0..active_rules.len() {
-            let rid = active_rules.get(i).unwrap();
+        for rid in active_rules.iter() {
             if rid != rule_id {
                 new_rules.push_back(rid);
             }
@@ -294,12 +343,17 @@ impl RegulatoryCheck {
     ) -> Result<(), ContractError> {
         caller.require_auth();
 
-        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(ContractError::NotInitialized)?;
 
         if caller != admin {
             return Err(ContractError::NotAuthorized);
         }
 
+        let jurisdiction = Self::normalize_jurisdiction(&env, &jurisdiction);
         let key = DataKey::AddressJurisdiction(account);
         env.storage().persistent().set(&key, &jurisdiction);
 
@@ -338,68 +392,58 @@ impl RegulatoryCheck {
             };
         }
 
-        let source_jur = source_jur.unwrap();
-        let dest_jur = dest_jur.unwrap();
+        let source_jur = Self::normalize_jurisdiction(&env, &source_jur.unwrap());
+        let dest_jur = Self::normalize_jurisdiction(&env, &dest_jur.unwrap());
+        let host_jurisdiction = Self::normalize_jurisdiction(&env, &host_jurisdiction);
 
-        // Get active rules
-        let active_rules: Vec<String> = env
-            .storage()
-            .instance()
-            .get(&DataKey::ActiveRuleIds)
-            .unwrap_or(Vec::new(&env));
+        // Evaluate rules in explicit priority order rather than the order they
+        // happened to be inserted into ActiveRuleIds, so the governing rule for
+        // a transaction is a property of the rule set and not of its history.
+        let ordered_rules = Self::rules_in_priority_order(&env);
 
         // Find matching rule
-        for i in 0..active_rules.len() {
-            let rule_id = active_rules.get(i).unwrap();
-            let rule_key = DataKey::Rule(rule_id.clone());
-
-            if let Some(rule) = env
-                .storage()
-                .persistent()
-                .get::<DataKey, JurisdictionRule>(&rule_key)
-            {
-                if Self::rule_matches(
-                    &env,
-                    &rule,
-                    &source_jur,
-                    &dest_jur,
-                    &host_jurisdiction,
-                    &operation,
-                ) {
-                    // Rule matched
-                    if rule.is_allowed {
-                        if let Some(authority) = rule.required_authority.clone() {
-                            // Requires authorization
-                            return ValidationResult {
-                                is_compliant: true,
-                                rule_id: Some(rule.rule_id.clone()),
-                                requires_authorization: true,
-                                authority_address: Some(authority),
-                                error_message: None,
-                            };
-                        } else {
-                            // Allowed without authorization
-                            return ValidationResult {
-                                is_compliant: true,
-                                rule_id: Some(rule.rule_id.clone()),
-                                requires_authorization: false,
-                                authority_address: None,
-                                error_message: None,
-                            };
-                        }
-                    } else {
-                        // Explicitly prohibited
+        for rule in ordered_rules.iter() {
+            if Self::rule_matches(
+                &env,
+                &rule,
+                &source_jur,
+                &dest_jur,
+                &host_jurisdiction,
+                &operation,
+            ) {
+                // Rule matched
+                if rule.is_allowed {
+                    if let Some(authority) = rule.required_authority.clone() {
+                        // Requires authorization
                         return ValidationResult {
-                            is_compliant: false,
+                            is_compliant: true,
+                            rule_id: Some(rule.rule_id.clone()),
+                            requires_authorization: true,
+                            authority_address: Some(authority),
+                            error_message: None,
+                        };
+                    } else {
+                        // Allowed without authorization
+                        return ValidationResult {
+                            is_compliant: true,
                             rule_id: Some(rule.rule_id.clone()),
                             requires_authorization: false,
                             authority_address: None,
-                            error_message: Some(String::from_str(
-                                &env,
-                                "Transaction prohibited by rule",
-                            )),
+                            error_message: None,
                         };
                     }
+                } else {
+                    // Explicitly prohibited
+                    return ValidationResult {
+                        is_compliant: false,
+                        rule_id: Some(rule.rule_id.clone()),
+                        requires_authorization: false,
+                        authority_address: None,
+                        error_message: Some(String::from_str(
+                            &env,
+                            "Transaction prohibited by rule",
+                        )),
+                    };
                 }
             }
         }
@@ -434,9 +478,7 @@ impl RegulatoryCheck {
             .get(&key)
             .ok_or(ContractError::InvalidApprovalKey)?;
 
-        // Check if expired (7 days = 604800 seconds)
-        let current_time = env.ledger().timestamp();
-        if current_time > pending.timestamp + 604800 {
+        if Self::is_expired(&env, &pending) {
             return Err(ContractError::ApprovalExpired);
         }
 
@@ -447,26 +489,74 @@ impl RegulatoryCheck {
         Ok(())
     }
 
-    /// Create pending approval request
+    /// Create a pending approval request and return its on-chain derived key.
+    ///
+    /// Security model (#819):
+    /// * `requester` must authorize the call and must be either the `source`
+    ///   of the operation or the configured carbon asset contract (when the
+    ///   approval is opened cross-contract during a transfer/retirement).
+    /// * The key is never supplied by the caller. It is derived as
+    ///   `sha256(token_id || source || destination || operation || nonce)`,
+    ///   where `nonce` is a per-source counter incremented on every call, so
+    ///   keys are unique over time and cannot be squatted in advance.
+    /// * An existing approval is never overwritten; a collision returns
+    ///   `ContractError::ApprovalAlreadyExists`, so an approved transfer can
+    ///   never be reset to unapproved.
+    /// * An `appr_new` event is published with the key and all of its inputs.
     pub fn create_pending_approval(
         env: Env,
-        approval_key: BytesN<32>,
+        requester: Address,
         token_id: u32,
         source: Address,
         destination: Address,
         operation: OperationType,
-    ) {
+    ) -> Result<BytesN<32>, ContractError> {
+        let carbon_asset_contract: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::CarbonAssetContract)
+            .ok_or(ContractError::NotInitialized)?;
+
+        requester.require_auth();
+
+        if requester != source && requester != carbon_asset_contract {
+            return Err(ContractError::NotAuthorized);
+        }
+
+        let nonce_key = DataKey::ApprovalNonce(source.clone());
+        let nonce: u64 = env.storage().persistent().get(&nonce_key).unwrap_or(0);
+
+        let approval_key =
+            Self::derive_approval_key(&env, token_id, &source, &destination, &operation, nonce);
+        let key = DataKey::PendingApproval(approval_key.clone());
+
+        if env.storage().persistent().has(&key) {
+            return Err(ContractError::ApprovalAlreadyExists);
+        }
+
         let pending = PendingApproval {
+            token_id,
+            source: source.clone(),
+            destination: destination.clone(),
+            operation: operation.clone(),
+            timestamp: env.ledger().timestamp(),
+            approved: false,
+        };
+        env.storage().persistent().set(&key, &pending);
+        env.storage().persistent().set(&nonce_key, &(nonce + 1));
+
+        events::emit_approval_created_event(
+            &env,
+            approval_key.clone(),
+            requester,
             token_id,
             source,
             destination,
             operation,
-            timestamp: env.ledger().timestamp(),
-            approved: false,
-        };
+            nonce,
+        );
 
-        let key = DataKey::PendingApproval(approval_key);
-        env.storage().persistent().set(&key, &pending);
+        Ok(approval_key)
     }
 
     /// Check if approval exists and is valid
@@ -478,17 +568,153 @@ impl RegulatoryCheck {
             .persistent()
             .get::<DataKey, PendingApproval>(&key)
         {
-            let current_time = env.ledger().timestamp();
-            // Check if not expired and approved
-            pending.approved && current_time <= pending.timestamp + 604800
+            pending.approved && !Self::is_expired(&env, &pending)
         } else {
             false
         }
     }
 
+    /// Returns the stored pending approval for `approval_key`, if any.
+    pub fn get_pending_approval(env: Env, approval_key: BytesN<32>) -> Option<PendingApproval> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::PendingApproval(approval_key))
+    }
+
+    /// Returns the nonce that the next approval created for `source` will use.
+    pub fn get_approval_nonce(env: Env, source: Address) -> u64 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::ApprovalNonce(source))
+            .unwrap_or(0)
+    }
+
+    /// Returns the approval validity window in seconds.
+    pub fn get_approval_validity(env: Env) -> u64 {
+        Self::approval_validity(&env)
+    }
+
+    /// Admin-only: set the approval validity window in seconds (must be > 0).
+    pub fn set_approval_validity(
+        env: Env,
+        caller: Address,
+        validity_secs: u64,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(ContractError::NotInitialized)?;
+
+        if caller != admin {
+            return Err(ContractError::NotAuthorized);
+        }
+        if validity_secs == 0 {
+            return Err(ContractError::InvalidApprovalValidity);
+        }
+
+        env.storage()
+            .instance()
+            .set(&DataKey::ApprovalValidity, &validity_secs);
+        Ok(())
+    }
+
+    fn approval_validity(env: &Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey::ApprovalValidity)
+            .unwrap_or(APPROVAL_VALIDITY_SECS)
+    }
+
+    fn is_expired(env: &Env, pending: &PendingApproval) -> bool {
+        let expires_at = pending
+            .timestamp
+            .saturating_add(Self::approval_validity(env));
+        env.ledger().timestamp() > expires_at
+    }
+
+    /// `sha256(token_id || source || destination || operation || nonce)`.
+    /// Addresses are XDR-encoded (self-delimiting), integers are big-endian.
+    fn derive_approval_key(
+        env: &Env,
+        token_id: u32,
+        source: &Address,
+        destination: &Address,
+        operation: &OperationType,
+        nonce: u64,
+    ) -> BytesN<32> {
+        let mut payload = Bytes::new(env);
+        payload.append(&Bytes::from_array(env, &token_id.to_be_bytes()));
+        payload.append(&source.clone().to_xdr(env));
+        payload.append(&destination.clone().to_xdr(env));
+        let op: u32 = match operation {
+            OperationType::TRANSFER => 0,
+            OperationType::RETIREMENT => 1,
+        };
+        payload.append(&Bytes::from_array(env, &op.to_be_bytes()));
+        payload.append(&Bytes::from_array(env, &nonce.to_be_bytes()));
+        env.crypto().sha256(&payload).into()
+    }
+
     // ========================================================================
     // Helper Functions
     // ========================================================================
+
+    fn validate_rule_schema(
+        env: &Env,
+        rule: &mut JurisdictionRule,
+    ) -> Result<(), ContractError> {
+        if rule.rule_id.len() == 0
+            || rule.rule_id.len() > 100
+            || rule.description.len() > 100
+            || rule.source_jur.len() > 10
+            || rule.dest_jur.len() > 10
+            || rule.host_jur.len() > 10
+        {
+            return Err(ContractError::InvalidRuleSchema);
+        }
+
+        rule.source_jur = Self::normalize_jurisdiction(env, &rule.source_jur);
+        rule.dest_jur = Self::normalize_jurisdiction(env, &rule.dest_jur);
+        rule.host_jur = Self::normalize_jurisdiction(env, &rule.host_jur);
+
+        if rule.source_jur.len() == 0 || rule.dest_jur.len() == 0 || rule.host_jur.len() == 0 {
+            return Err(ContractError::InvalidRuleSchema);
+        }
+
+        Ok(())
+    }
+
+    fn normalize_jurisdiction(env: &Env, jurisdiction: &String) -> String {
+        if jurisdiction.len() > 10 {
+            return jurisdiction.clone();
+        }
+
+        let bytes = jurisdiction.to_bytes();
+        let mut start = 0;
+        let mut end = jurisdiction.len();
+
+        while start < end && bytes.get(start).unwrap_or(0).is_ascii_whitespace() {
+            start += 1;
+        }
+        while end > start && bytes.get(end - 1).unwrap_or(0).is_ascii_whitespace() {
+            end -= 1;
+        }
+
+        let mut normalized = [0u8; 10];
+        let mut normalized_len = 0;
+        for index in start..end {
+            let byte = bytes.get(index).unwrap_or(0);
+            normalized[normalized_len] = match byte {
+                b'a'..=b'z' => byte - 32,
+                _ => byte,
+            };
+            normalized_len += 1;
+        }
+        String::from_bytes(env, &normalized[..normalized_len])
+    }
 
     fn rule_matches(
         env: &Env,
@@ -504,15 +730,19 @@ impl RegulatoryCheck {
             return false;
         }
 
-        if rule.source_jur != any && rule.source_jur != *source_jur {
+        let rule_source = Self::normalize_jurisdiction(env, &rule.source_jur);
+        let rule_dest = Self::normalize_jurisdiction(env, &rule.dest_jur);
+        let rule_host = Self::normalize_jurisdiction(env, &rule.host_jur);
+
+        if rule_source != any && rule_source != *source_jur {
             return false;
         }
 
-        if rule.dest_jur != any && rule.dest_jur != *dest_jur {
+        if rule_dest != any && rule_dest != *dest_jur {
             return false;
         }
 
-        if rule.host_jur != any && rule.host_jur != *host_jur {
+        if rule_host != any && rule_host != *host_jur {
             return false;
         }
 
@@ -531,7 +761,11 @@ impl RegulatoryCheck {
     ) -> Result<(), ContractError> {
         caller.require_auth();
 
-        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(ContractError::NotInitialized)?;
 
         if caller != admin {
             return Err(ContractError::NotAuthorized);
@@ -549,7 +783,11 @@ impl RegulatoryCheck {
     ) -> Result<(), ContractError> {
         caller.require_auth();
 
-        let governance: Address = env.storage().instance().get(&DataKey::Governance).unwrap();
+        let governance: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Governance)
+            .ok_or(ContractError::NotInitialized)?;
 
         if caller != governance {
             return Err(ContractError::NotAuthorized);
@@ -561,17 +799,148 @@ impl RegulatoryCheck {
         Ok(())
     }
 
-    /// Get rule by ID
+    /// Get rule by ID. Returns the current, live rule — `None` once the
+    /// rule has been deactivated, even though its content is still
+    /// retrievable via `get_rule_history`/`get_rule_at_version` (#565).
     pub fn get_rule(env: Env, rule_id: String) -> Option<JurisdictionRule> {
         let key = DataKey::Rule(rule_id);
         env.storage().persistent().get(&key)
     }
 
-    /// Get all active rule IDs
+    /// Returns every version of a rule ever seen, oldest first: each
+    /// superseded version archived by `update_rule`/`deactivate_rule`,
+    /// followed by the current live version if the rule is still active
+    /// (#565). Returns an empty vector if `rule_id` has never existed.
+    pub fn get_rule_history(env: Env, rule_id: String) -> Vec<JurisdictionRule> {
+        let mut history = Vec::new(&env);
+
+        let latest_version: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::RuleVersion(rule_id.clone()))
+            .unwrap_or(0);
+
+        for version in 1..=latest_version {
+            if let Some(archived) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, JurisdictionRule>(&DataKey::RuleHistory(rule_id.clone(), version))
+            {
+                history.push_back(archived);
+            }
+        }
+
+        // The current live version (if the rule is still active) hasn't
+        // been archived yet — it only gets archived on the *next*
+        // update_rule/deactivate_rule call — so append it explicitly.
+        if let Some(current) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, JurisdictionRule>(&DataKey::Rule(rule_id))
+        {
+            history.push_back(current);
+        }
+
+        history
+    }
+
+    /// Resolves a rule's content as of a specific version number, whether
+    /// that version is the current live one or an archived, superseded one
+    /// (#565). Returns `None` if `rule_id` never had that version.
+    pub fn get_rule_at_version(
+        env: Env,
+        rule_id: String,
+        version: u32,
+    ) -> Option<JurisdictionRule> {
+        if let Some(current) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, JurisdictionRule>(&DataKey::Rule(rule_id.clone()))
+        {
+            if current.version == version {
+                return Some(current);
+            }
+        }
+
+        env.storage()
+            .persistent()
+            .get(&DataKey::RuleHistory(rule_id, version))
+    }
+
+    /// Get all active rule IDs, in raw storage-insertion order.
+    ///
+    /// This is *not* the order rules are evaluated in — see
+    /// `get_rules_by_priority` for that.
     pub fn get_active_rules(env: Env) -> Vec<String> {
         env.storage()
             .instance()
             .get(&DataKey::ActiveRuleIds)
             .unwrap_or(Vec::new(&env))
+    }
+
+    /// Get the active rules in exactly the order `validate_transaction`
+    /// evaluates them: ascending `priority` (lower wins), ties broken by
+    /// ascending `rule_id`.
+    ///
+    /// Operators can call this to audit precedence directly instead of
+    /// re-deriving it from insertion order.
+    pub fn get_rules_by_priority(env: Env) -> Vec<JurisdictionRule> {
+        Self::rules_in_priority_order(&env)
+    }
+
+    /// Loads every active rule and returns them in evaluation order.
+    ///
+    /// Rule IDs with no stored rule are skipped rather than trapping, matching
+    /// the tolerance the previous inline loop had for a dangling ID.
+    fn rules_in_priority_order(env: &Env) -> Vec<JurisdictionRule> {
+        let active_rule_ids: Vec<String> = env
+            .storage()
+            .instance()
+            .get(&DataKey::ActiveRuleIds)
+            .unwrap_or(Vec::new(env));
+
+        // Insertion sort: the active rule set is small and bounded by
+        // governance, and this avoids allocating a scratch buffer in a
+        // no_std contract.
+        let mut ordered: Vec<JurisdictionRule> = Vec::new(env);
+        for rule_id in active_rule_ids.iter() {
+            let rule_key = DataKey::Rule(rule_id.clone());
+            let rule: JurisdictionRule = match env
+                .storage()
+                .persistent()
+                .get::<DataKey, JurisdictionRule>(&rule_key)
+            {
+                Some(r) => r,
+                None => continue,
+            };
+
+            let mut position = ordered.len();
+            for index in 0..ordered.len() {
+                let existing = match ordered.get(index) {
+                    Some(e) => e,
+                    None => continue,
+                };
+                if Self::rule_precedes(&rule, &existing) {
+                    position = index;
+                    break;
+                }
+            }
+            ordered.insert(position, rule);
+        }
+
+        ordered
+    }
+
+    /// Returns true when rule `a` must be evaluated before rule `b`.
+    ///
+    /// Precedence is lower `priority` first; equal priorities are ordered by
+    /// ascending `rule_id`. Because `rule_id` is unique across active rules,
+    /// this is a total order — two distinct rules can never tie, so the
+    /// evaluated sequence is fully deterministic.
+    fn rule_precedes(a: &JurisdictionRule, b: &JurisdictionRule) -> bool {
+        if a.priority != b.priority {
+            return a.priority < b.priority;
+        }
+        a.rule_id < b.rule_id
     }
 }

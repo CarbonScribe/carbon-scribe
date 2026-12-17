@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect } from 'react';
+import React, { useEffect, useState, useRef } from 'react';
 import { useStore } from '@/lib/store/store';
 
 // Dashboard
@@ -105,6 +105,8 @@ function TimeLapseSkeleton() {
 }
 
 export default function SystemHealthDashboard() {
+  const [selectedMetric, setSelectedMetric] = useState('latency_p99');
+  
   const fetchDetailedStatus = useStore(state => state.fetchDetailedStatus);
   const fetchServices = useStore(state => state.fetchServices);
   const fetchAlerts = useStore(state => state.fetchAlerts);
@@ -113,6 +115,7 @@ export default function SystemHealthDashboard() {
   const fetchUptimeStats = useStore(state => state.fetchUptimeStats);
   const clearHealthData = useStore(state => state.clearHealthData);
   const isAuthenticated = useStore(state => state.isAuthenticated);
+  const chartContainerRef = useRef<HTMLDivElement>(null);
 
   // Derive loading state from health store slice
   const statusLoading = useStore(state => state.healthLoading?.isFetchingStatus ?? false);
@@ -136,6 +139,12 @@ export default function SystemHealthDashboard() {
       clearHealthData();
     };
   }, [isAuthenticated, fetchDetailedStatus, fetchServices, fetchAlerts, fetchMetrics, fetchDependencies, fetchUptimeStats, clearHealthData]);
+
+  useEffect(() => {
+    if (isAuthenticated) {
+      fetchMetrics('1h');
+    }
+  }, [selectedMetric, fetchMetrics, isAuthenticated]);
 
   if (!isAuthenticated) {
     return (
@@ -188,7 +197,7 @@ export default function SystemHealthDashboard() {
               <h2 className="text-lg font-bold text-gray-800">Satellite Time-Lapse</h2>
               <span className="text-sm text-gray-500">Project Monitoring</span>
             </div>
-            <TimeLapseViewer 
+            <TimeLapseViewer
               projectId={projectId}
               className="w-full"
             />
@@ -225,13 +234,13 @@ export default function SystemHealthDashboard() {
               <h2 className="text-lg font-bold text-gray-800">System Metrics</h2>
               {!metricsLoading && (
                 <div className="flex flex-wrap items-center gap-3">
-                  <MetricSelector />
+                  <MetricSelector value={selectedMetric} onChange={setSelectedMetric} />
                   <ChartControls />
-                  <ChartExport />
+                  <ChartExport chartRef={chartContainerRef} />
                 </div>
               )}
             </div>
-            {metricsLoading ? <ChartSkeleton /> : <MetricsTimeSeries />}
+            {metricsLoading ? <ChartSkeleton /> : <MetricsTimeSeries chartRef={chartContainerRef} />}
           </section>
 
           <section aria-label="Service Topology" aria-busy={servicesLoading}>

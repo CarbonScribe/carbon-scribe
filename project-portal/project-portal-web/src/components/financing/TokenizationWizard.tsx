@@ -1,10 +1,12 @@
 'use client';
 
 import { useState, useEffect } from 'react';
-import { Coins, Calculator, FileText, TrendingUp, AlertCircle, CheckCircle, Clock, ArrowRight, Sparkles } from 'lucide-react';
+import { Coins, Calculator, FileText, TrendingUp, AlertCircle, CheckCircle, Clock, ArrowRight, Sparkles, Copy } from 'lucide-react';
 import { type CarbonCredit, type CalculateCreditsRequest, type CreditStatusResponse } from '@/lib/api/financing.api';
 import { useStore } from '@/lib/store/store';
 import type { FinancingCredit } from '@/lib/store/financing/financing.types';
+import { getStellarExpertTxUrl } from '@/lib/stellar/retirement';
+import { confirmMintOnChain } from '@/lib/stellar/carbonTokens';
 
 interface TokenizationWizardProps {
   projectId: string;
@@ -16,6 +18,35 @@ type WizardStep = 'calculate' | 'review' | 'mint' | 'complete';
 
 const TokenizationWizard: React.FC<TokenizationWizardProps> = ({ projectId, onCreditCreated, onCreditMinted }) => {
   const [currentStep, setCurrentStep] = useState<WizardStep>('calculate');
+  const [confirmingOnChain, setConfirmingOnChain] = useState(false);
+  const [onChainError, setOnChainError] = useState<string | null>(null);
+  const [copiedHash, setCopiedHash] = useState<string | null>(null);
+
+  const stellarNetwork = (process.env.NEXT_PUBLIC_STELLAR_NETWORK as 'testnet' | 'public') || 'public';
+
+  const copyToClipboard = async (text: string) => {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        // Fallback for older browsers or non-secure contexts
+        const textArea = document.createElement('textarea');
+        textArea.value = text;
+        textArea.style.position = 'fixed';
+        textArea.style.left = '-999999px';
+        textArea.style.top = '-999999px';
+        document.body.appendChild(textArea);
+        textArea.focus();
+        textArea.select();
+        document.execCommand('copy');
+        textArea.remove();
+      }
+      setCopiedHash(text);
+      setTimeout(() => setCopiedHash(null), 2000);
+    } catch (err) {
+      console.error('Failed to copy:', err);
+    }
+  };
   const [formData, setFormData] = useState<CalculateCreditsRequest>({
     methodology_code: 'AM001',
     vintage_year: new Date().getFullYear(),
@@ -108,9 +139,26 @@ const TokenizationWizard: React.FC<TokenizationWizardProps> = ({ projectId, onCr
       if (!status) return;
       setCreditStatus(status);
       if (status.status === 'minted') {
+        // #715 — verify on-chain before complete UI
+        const hash =
+          status.mint_transaction_hash ||
+          mintedCredit.mint_transaction_hash ||
+          '';
+        setConfirmingOnChain(true);
+        setOnChainError(null);
+        const result = await confirmMintOnChain(hash);
+        setConfirmingOnChain(false);
+        if (!result.confirmed) {
+          setOnChainError(
+            result.error ||
+              'Could not confirm the mint transaction on Stellar. The complete step is blocked until confirmation succeeds.',
+          );
+          return;
+        }
         setCurrentStep('complete');
       }
     } catch {
+      setConfirmingOnChain(false);
     }
   };
 
@@ -403,13 +451,38 @@ const TokenizationWizard: React.FC<TokenizationWizardProps> = ({ projectId, onCr
                 <Clock className="w-4 h-4 mr-2 animate-spin text-blue-600" />
                 <span className="font-medium text-blue-900">
                   {creditStatus?.status || mintedCredit.status}
+                {confirmingOnChain && (
+                  <span className="ml-2 text-sm text-blue-600">Confirming on-chain…</span>
+                )}
+                {onChainError && (
+                  <p role="alert" className="mt-2 text-sm text-red-600">{onChainError}</p>
+                )}
                 </span>
               </div>
             </div>
             {creditStatus?.mint_transaction_hash && (
               <div>
                 <span className="text-sm text-blue-700">Transaction Hash:</span>
-                <div className="font-mono text-xs text-blue-900 break-all">{creditStatus.mint_transaction_hash}</div>
+                <div className="flex items-center gap-2 mt-1">
+                  <a
+                    href={getStellarExpertTxUrl(creditStatus.mint_transaction_hash, stellarNetwork)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="font-mono text-xs text-blue-900 hover:text-blue-700 underline break-all"
+                  >
+                    {creditStatus.mint_transaction_hash}
+                  </a>
+                  <button
+                    onClick={() => creditStatus.mint_transaction_hash && copyToClipboard(creditStatus.mint_transaction_hash)}
+                    className="p-1 hover:bg-blue-100 rounded transition-colors"
+                    title="Copy to clipboard"
+                  >
+                    <Copy className="w-4 h-4 text-blue-600" />
+                  </button>
+                  {copiedHash === creditStatus.mint_transaction_hash && (
+                    <span className="text-xs text-blue-600">Copied!</span>
+                  )}
+                </div>
               </div>
             )}
           </div>
@@ -443,7 +516,26 @@ const TokenizationWizard: React.FC<TokenizationWizardProps> = ({ projectId, onCr
             {mintedCredit.mint_transaction_hash && (
               <div>
                 <span className="text-sm text-green-700">Transaction Hash:</span>
-                <div className="font-mono text-xs text-green-900 break-all mt-1">{mintedCredit.mint_transaction_hash}</div>
+                <div className="flex items-center gap-2 mt-1">
+                  <a
+                    href={getStellarExpertTxUrl(mintedCredit.mint_transaction_hash, stellarNetwork)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="font-mono text-xs text-green-900 hover:text-green-700 underline break-all"
+                  >
+                    {mintedCredit.mint_transaction_hash}
+                  </a>
+                  <button
+                    onClick={() => mintedCredit.mint_transaction_hash && copyToClipboard(mintedCredit.mint_transaction_hash)}
+                    className="p-1 hover:bg-green-100 rounded transition-colors"
+                    title="Copy to clipboard"
+                  >
+                    <Copy className="w-4 h-4 text-green-600" />
+                  </button>
+                  {copiedHash === mintedCredit.mint_transaction_hash && (
+                    <span className="text-xs text-green-600">Copied!</span>
+                  )}
+                </div>
               </div>
             )}
             {mintedCredit.minted_at && (

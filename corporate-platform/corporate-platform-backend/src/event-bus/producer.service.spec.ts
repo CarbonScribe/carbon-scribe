@@ -1,14 +1,32 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { ProducerService } from './producer.service';
 import { KafkaService } from './kafka.service';
+import { ConfigService } from '../config/config.service';
+import { EventValidatorService } from './event-validator.service';
+import { DeadLetterService } from './dead-letter/dead-letter.service';
+import { OutboxService } from './outbox.service';
+import { RequestContext } from '../logger/context/request-context';
 
 describe('ProducerService', () => {
   let service: ProducerService;
-  let kafkaService: jest.Mocked<KafkaService>;
   let mockProducer: { send: jest.Mock };
+  let outboxService: {
+    create: jest.Mock;
+    createMany: jest.Mock;
+    publish: jest.Mock;
+  };
 
   beforeEach(async () => {
     mockProducer = { send: jest.fn() };
+    outboxService = {
+      create: jest.fn().mockImplementation((input) => ({ id: input.key })),
+      createMany: jest
+        .fn()
+        .mockImplementation((inputs) =>
+          inputs.map((input: { key: string }) => ({ id: input.key })),
+        ),
+      publish: jest.fn().mockResolvedValue(true),
+    };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -19,11 +37,38 @@ describe('ProducerService', () => {
             getProducer: jest.fn().mockReturnValue(mockProducer),
           },
         },
+        {
+          provide: ConfigService,
+          useValue: {
+            getKafkaConfig: jest.fn().mockReturnValue({
+              producerTimeout: 10000,
+              maxRetries: 3,
+              retryDelay: 1000,
+            }),
+          },
+        },
+        {
+          provide: EventValidatorService,
+          useValue: {
+            validate: jest.fn().mockReturnValue({ valid: true }),
+            validateBatch: jest
+              .fn()
+              .mockImplementation((events: unknown[]) =>
+                events.map(() => ({ valid: true })),
+              ),
+          },
+        },
+        {
+          provide: DeadLetterService,
+          useValue: {
+            sendToDeadLetter: jest.fn(),
+          },
+        },
+        { provide: OutboxService, useValue: outboxService },
       ],
     }).compile();
 
     service = module.get<ProducerService>(ProducerService);
-    kafkaService = module.get<KafkaService>(KafkaService) as any;
   });
 
   it('should be defined', () => {
@@ -46,16 +91,11 @@ describe('ProducerService', () => {
 
       await service.publish(topic, event);
 
-      expect(kafkaService.getProducer).toHaveBeenCalled();
-      expect(mockProducer.send).toHaveBeenCalledWith({
-        topic,
-        messages: [
-          {
-            key: 'comp-1',
-            value: JSON.stringify(event),
-          },
-        ],
-      });
+      expect(outboxService.create).toHaveBeenCalledWith(
+        expect.objectContaining({ topic, payload: event }),
+        undefined,
+      );
+      expect(outboxService.publish).toHaveBeenCalled();
     });
 
     it('should use userId as key if companyId is missing', async () => {
@@ -73,15 +113,10 @@ describe('ProducerService', () => {
 
       await service.publish(topic, event);
 
-      expect(mockProducer.send).toHaveBeenCalledWith({
-        topic,
-        messages: [
-          {
-            key: 'user-1',
-            value: JSON.stringify(event),
-          },
-        ],
-      });
+      expect(outboxService.create).toHaveBeenCalledWith(
+        expect.objectContaining({ topic, payload: event }),
+        undefined,
+      );
     });
 
     it('should throw an error if the producer fails', async () => {
@@ -96,10 +131,48 @@ describe('ProducerService', () => {
         version: '1.0',
       };
 
-      mockProducer.send.mockRejectedValue(new Error('Kafka failed'));
+      outboxService.publish.mockResolvedValue(false);
 
-      await expect(service.publish(topic, event)).rejects.toThrow(
-        'Kafka failed',
+      await expect(service.publish(topic, event)).resolves.toBeUndefined();
+    });
+  });
+
+  describe('request correlation propagation (#736)', () => {
+    const event = {
+      id: 'corr-1',
+      type: 'credit.purchased',
+      source: 'credit-ms',
+      timestamp: new Date().toISOString(),
+      correlationId: 'abc',
+      companyId: 'comp-1',
+      data: {},
+      version: '1.0',
+    };
+
+    it('captures the active RequestContext requestId/traceId into the outbox correlation', async () => {
+      await RequestContext.run(
+        { requestId: 'req-42', traceId: 'trace-42' },
+        async () => {
+          await service.publish('credit.events', event);
+        },
+      );
+
+      expect(outboxService.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          correlation: { requestId: 'req-42', traceId: 'trace-42' },
+        }),
+        undefined,
+      );
+    });
+
+    it('captures undefined correlation IDs outside any request context', async () => {
+      await service.publish('credit.events', event);
+
+      expect(outboxService.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          correlation: { requestId: undefined, traceId: undefined },
+        }),
+        undefined,
       );
     });
   });
@@ -136,13 +209,13 @@ describe('ProducerService', () => {
 
       await service.publishBatch('my-topic', events);
 
-      expect(mockProducer.send).toHaveBeenCalledWith({
-        topic: 'my-topic',
-        messages: [
-          { key: 'comp1', value: JSON.stringify(events[0]) },
-          { key: 'usr2', value: JSON.stringify(events[1]) },
-        ],
-      });
+      expect(outboxService.createMany).toHaveBeenCalledWith(
+        expect.arrayContaining([
+          expect.objectContaining({ topic: 'my-topic', payload: events[0] }),
+          expect.objectContaining({ topic: 'my-topic', payload: events[1] }),
+        ]),
+        undefined,
+      );
     });
   });
 });

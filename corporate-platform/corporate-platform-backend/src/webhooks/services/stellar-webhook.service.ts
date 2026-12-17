@@ -1,4 +1,9 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import {
+  ConflictException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
 import { PrismaService } from '../../shared/database/prisma.service';
 import {
   StellarWebhookDto,
@@ -16,6 +21,16 @@ export class StellarWebhookService {
     this.logger.log(
       `Registering transaction confirmation for hash: ${dto.transactionHash}`,
     );
+
+    const existing = await this.prisma.transactionConfirmation.findUnique({
+      where: { transactionHash: dto.transactionHash },
+      select: { companyId: true },
+    });
+    if (existing && existing.companyId !== dto.companyId) {
+      throw new ConflictException(
+        'Transaction confirmation belongs to another company',
+      );
+    }
 
     return this.prisma.transactionConfirmation.upsert({
       where: { transactionHash: dto.transactionHash },
@@ -39,6 +54,7 @@ export class StellarWebhookService {
     hash: string,
     status: TransactionStatus,
     ledger?: number,
+    pagingToken?: string,
   ) {
     const confirmation = await this.prisma.transactionConfirmation.findUnique({
       where: { transactionHash: hash },
@@ -58,6 +74,7 @@ export class StellarWebhookService {
         confirmations: { increment: 1 },
         ledgerSequence: ledger,
         finalizedAt: status === TransactionStatus.CONFIRMED ? new Date() : null,
+        ...(pagingToken !== undefined && { pagingToken }),
       },
     });
   }

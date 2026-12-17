@@ -33,15 +33,24 @@ import {
   getTokenExpiry,
 } from '@/lib/auth/token-storage';
 import { reportError } from '@/lib/telemetry/errorReporter';
+import { useHydrated } from '@/hooks/useHydrated';
+import { isClient, safeGetItem, safeSetItem, safeRemoveItem } from '@/lib/utils/hydration';
+import {
+  broadcastAuthEvent,
+  createAuthChannel,
+  isAuthStorageKey,
+  tryAcquireRefreshLeadership,
+  type AuthBroadcastMessage,
+} from '@/lib/auth/cross-tab-auth';
+import {
+  SESSION_WARNING_SECONDS,
+  SESSION_GRACE_SECONDS,
+  TOKEN_REFRESH_BUFFER,
+} from '@/lib/auth/sessionConfig';
+import { clearAllUnsavedChanges } from '@/lib/forms/unsavedChangesRegistry';
+import { getLoginRedirectUrl, getSafeRedirectTarget } from '@/lib/auth/redirect';
 
 export type SessionExpiryState = 'active' | 'warning' | 'grace' | 'expired';
-
-const SESSION_WARNING_SECONDS =
-  parseInt(process.env.NEXT_PUBLIC_SESSION_EXPIRY_WARNING_MINUTES || '5', 10) * 60;
-const SESSION_GRACE_SECONDS =
-  parseInt(process.env.NEXT_PUBLIC_SESSION_GRACE_SECONDS || '30', 10);
-const TOKEN_REFRESH_BUFFER =
-  parseInt(process.env.NEXT_PUBLIC_TOKEN_REFRESH_BUFFER || '60', 10);
 
 interface AuthContextType {
   user: AuthUser | null;
@@ -55,7 +64,7 @@ interface AuthContextType {
   hasAnyRole: (roles: AuthRole[]) => boolean;
   hasPermission: (permission: AuthPermission) => boolean;
   canAccessRoute: (path: string) => { allowed: boolean; reason?: string };
-  login: (credentials: LoginCredentials) => Promise<void>;
+  login: (credentials: LoginCredentials, redirectTarget?: string | null) => Promise<void>;
   register: (credentials: RegisterCredentials) => Promise<void>;
   logout: () => Promise<void>;
   refreshToken: () => Promise<boolean>;
@@ -73,6 +82,8 @@ function isPublicRoute(path: string): boolean {
 }
 
 export function AuthProvider({ children }: { children: ReactNode }) {
+  // Use hydration-safe state initialization
+  const isHydrated = useHydrated();
   const [user, setUser] = useState<AuthUser | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [sessionExpiryState, setSessionExpiryState] = useState<SessionExpiryState>('active');
@@ -96,8 +107,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  // Initialize auth state from storage
+  // Initialize auth state from storage - runs only on client after hydration
   useEffect(() => {
+    // Skip initialization on server
+    if (!isClient()) {
+      setIsLoading(false);
+      return;
+    }
+
     const initAuth = async () => {
       try {
         const storedUser = getUser();
@@ -133,7 +150,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [syncProfile]);
 
   // Silent token refresh (no loading state)
-  const refreshTokenSilently = async (): Promise<boolean> => {
+  const refreshTokenSilently = useCallback(async (): Promise<boolean> => {
     try {
       const refreshToken = getRefreshToken();
       if (!refreshToken) return false;
@@ -142,20 +159,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (!response.accessToken || !response.refreshToken) {
         return false;
       }
-      
+
       // Store new tokens (backend returns 15min access token)
       storeTokens(response.accessToken, response.refreshToken, 900);
       const profile = await syncProfile(response.accessToken);
       if (!profile) {
         return false;
       }
-      
+
+      broadcastAuthEvent((window as any).__csAuthChannel ?? null, 'refresh');
       return true;
     } catch (error) {
       reportError(error, 'AuthContext', 'warning', { operation: 'refreshToken' });
       return false;
     }
-  };
+  }, [syncProfile]);
 
   // Manual token refresh
   const refreshToken = useCallback(async (): Promise<boolean> => {
@@ -166,20 +184,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } finally {
       setIsLoading(false);
     }
-  }, [syncProfile]);
+  }, [refreshTokenSilently]);
 
   // Renew session — same as refreshToken but semantically scoped to expiry UX
   const renewSession = useCallback(async (): Promise<boolean> => {
     const success = await refreshTokenSilently();
     if (success) {
       setSessionExpiryState('active');
+      // Telemetry (#549): distinguish a user-initiated renewal from a
+      // forced logout for support triage.
+      reportError('session_renewed', 'AuthContext', 'info', {
+        operation: 'renewSession',
+        outcome: 'renewed',
+      });
     }
     return success;
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [syncProfile]);
+  }, [refreshTokenSilently]);
 
   // Login function
-  const login = useCallback(async (credentials: LoginCredentials) => {
+  const login = useCallback(async (credentials: LoginCredentials, redirectTarget?: string | null) => {
     setIsLoading(true)
     try {
       const response = await loginApi(credentials)
@@ -194,7 +217,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         throw new Error('Unable to load user profile after login')
       }
 
-      router.push('/')
+      broadcastAuthEvent((window as any).__csAuthChannel ?? null, 'login')
+      router.push(getSafeRedirectTarget(redirectTarget) ?? '/')
     } catch (error) {
       reportError(error, 'AuthContext', 'error', { operation: 'login' })
       throw error
@@ -233,7 +257,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setIsLoading(true);
     try {
       const refreshToken = getRefreshToken();
-      
+
       // Call backend logout if refresh token exists
       if (refreshToken) {
         try {
@@ -246,13 +270,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } finally {
       // Always clear client-side data
       clearAuthData();
+      clearAllUnsavedChanges();
       setUser(null);
       setIsLoading(false);
-      
+
       // Redirect to login
-      router.push('/login');
+      router.push(getLoginRedirectUrl(pathname));
     }
-  }, [router]);
+  }, [pathname, router]);
 
   // Session expiry tracking: drives countdown banner and auto-refresh
   useEffect(() => {
@@ -284,8 +309,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         // Attempt silent auto-refresh within the refresh buffer window
         if (remaining <= TOKEN_REFRESH_BUFFER && now - lastRefreshAttempt > 30000) {
           lastRefreshAttempt = now;
-          await refreshTokenSilently();
-          // If successful the expiry timestamp updates; next tick clears the warning
+          // Only the elected leader tab performs proactive refresh (#550)
+          if (tryAcquireRefreshLeadership()) {
+            await refreshTokenSilently();
+          }
+          // Non-leaders pick up new tokens via storage / BroadcastChannel
         }
       } else {
         // Access token has expired — start / continue grace period
@@ -301,10 +329,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         } else {
           // Grace period over — force logout
           setSessionExpiryState('expired');
+          // Telemetry (#549): distinguish this forced logout from a
+          // user-initiated renewal for support triage.
+          reportError('session_expired_forced_logout', 'AuthContext', 'warning', {
+            operation: 'sessionExpiry',
+            outcome: 'forced-logout',
+          });
           clearAuthData();
+          clearAllUnsavedChanges();
           setUser(null);
           if (!isPublicRoute(pathname)) {
-            router.push('/login');
+            router.push(getLoginRedirectUrl(pathname));
           }
         }
       }
@@ -313,23 +348,101 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     tick();
     const interval = setInterval(tick, 1000);
     return () => clearInterval(interval);
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user, pathname, router]);
+  }, [user, pathname, router, refreshTokenSilently]);
 
-  // Protect routes
+  // Cross-tab auth sync (#550): BroadcastChannel + storage events
   useEffect(() => {
+    if (!isHydrated || typeof window === 'undefined') return;
+
+    const channel = createAuthChannel();
+    (window as any).__csAuthChannel = channel;
+
+    const handleRemoteLogout = () => {
+      clearAuthData();
+      clearAllUnsavedChanges();
+      setUser(null);
+      if (!isPublicRoute(pathname || '/')) {
+        router.push(getLoginRedirectUrl(pathname));
+      }
+    };
+
+    const handleRemoteLoginOrRefresh = async () => {
+      const token = getAccessToken();
+      if (!token) {
+        handleRemoteLogout();
+        return;
+      }
+      if (isTokenExpired()) {
+        const ok = await refreshTokenSilently();
+        if (!ok) handleRemoteLogout();
+        return;
+      }
+      await syncProfile(token);
+    };
+
+    const onBroadcast = (event: MessageEvent<AuthBroadcastMessage>) => {
+      const msg = event.data;
+      if (!msg || msg.source === undefined) return;
+      if (msg.type === 'logout') {
+        handleRemoteLogout();
+      } else if (msg.type === 'login' || msg.type === 'refresh' || msg.type === 'profile') {
+        void handleRemoteLoginOrRefresh();
+      }
+    };
+
+    const onStorage = (event: StorageEvent) => {
+      if (!isAuthStorageKey(event.key)) return;
+      if (event.key === 'cs_access_token' && !event.newValue) {
+        handleRemoteLogout();
+        return;
+      }
+      if (event.key === 'cs_access_token' && event.newValue) {
+        void handleRemoteLoginOrRefresh();
+        return;
+      }
+      if (event.key === 'cs_user' && event.newValue) {
+        void handleRemoteLoginOrRefresh();
+      }
+      if (event.key === 'cs_auth_event' && event.newValue) {
+        try {
+          const msg = JSON.parse(event.newValue) as AuthBroadcastMessage;
+          if (msg.type === 'logout') handleRemoteLogout();
+          else if (msg.type === 'login' || msg.type === 'refresh') void handleRemoteLoginOrRefresh();
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    channel?.addEventListener('message', onBroadcast);
+    window.addEventListener('storage', onStorage);
+
+    return () => {
+      channel?.removeEventListener('message', onBroadcast);
+      channel?.close();
+      window.removeEventListener('storage', onStorage);
+      if ((window as any).__csAuthChannel === channel) {
+        delete (window as any).__csAuthChannel;
+      }
+    };
+  }, [isHydrated, pathname, router, refreshTokenSilently, syncProfile]);
+
+  // Protect routes - only runs after hydration
+  useEffect(() => {
+
+    if (!isHydrated) return;
     if (isLoading) return; // Wait for auth initialization
 
     const currentPath = pathname || '/';
-    
+
     if (!user && !isPublicRoute(currentPath)) {
       // Redirect to login if not authenticated
-      router.push('/login');
+      router.push(getLoginRedirectUrl(currentPath));
     } else if (user && isPublicRoute(currentPath)) {
       // Redirect to dashboard if already authenticated
       router.push('/');
     }
-  }, [user, isLoading, pathname, router]);
+  }, [user, isLoading, pathname, router, isHydrated]);
 
   const role: AuthRole | null = user ? normalizeRole(user.role) : null;
   const permissions = user ? getPermissionsForRole(user.role) : [];

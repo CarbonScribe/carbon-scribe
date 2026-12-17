@@ -4,6 +4,7 @@ export const SecurityEvents = {
   AuthLogout: 'auth.logout',
   AuthPasswordChange: 'auth.password.change',
   AuthPasswordReset: 'auth.password.reset',
+  AuthPasswordResetFailed: 'auth.password.reset.failed',
   AuthPermissionDenied: 'auth.permission.denied',
   AuthRoleChanged: 'auth.role.changed',
   AuthCrossTenantAttempt: 'auth.cross-tenant.attempt',
@@ -22,7 +23,11 @@ export const SecurityEvents = {
   ReportExported: 'report.exported',
   SettingsChanged: 'settings.changed',
   RateLimitExceeded: 'rate-limit.exceeded',
+  IdempotentRequest: 'idempotent.request',
   SuspiciousPatternDetected: 'suspicious.pattern.detected',
+  AuthRefreshSuccess: 'auth.refresh.success',
+  AuthRefreshFailed: 'auth.refresh.failed',
+  AuthRefreshTokenReuse: 'auth.refresh.token.reuse',
 } as const;
 
 export type SecurityEventType =
@@ -46,6 +51,7 @@ export const EventSeverityMap: Record<
   [SecurityEvents.AuthLogout]: SecuritySeverity.Info,
   [SecurityEvents.AuthPasswordChange]: SecuritySeverity.Info,
   [SecurityEvents.AuthPasswordReset]: SecuritySeverity.Info,
+  [SecurityEvents.AuthPasswordResetFailed]: SecuritySeverity.Warning,
   [SecurityEvents.AuthPermissionDenied]: SecuritySeverity.Warning,
   [SecurityEvents.AuthRoleChanged]: SecuritySeverity.Warning,
   [SecurityEvents.AuthCrossTenantAttempt]: SecuritySeverity.Warning,
@@ -64,5 +70,9 @@ export const EventSeverityMap: Record<
   [SecurityEvents.ReportExported]: SecuritySeverity.Info,
   [SecurityEvents.SettingsChanged]: SecuritySeverity.Info,
   [SecurityEvents.RateLimitExceeded]: SecuritySeverity.Critical,
+  [SecurityEvents.IdempotentRequest]: SecuritySeverity.Info,
   [SecurityEvents.SuspiciousPatternDetected]: SecuritySeverity.Critical,
+  [SecurityEvents.AuthRefreshSuccess]: SecuritySeverity.Info,
+  [SecurityEvents.AuthRefreshFailed]: SecuritySeverity.Warning,
+  [SecurityEvents.AuthRefreshTokenReuse]: SecuritySeverity.Critical,
 };

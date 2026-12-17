@@ -2,6 +2,7 @@ package integration
 
 import (
 	"context"
+	"time"
 
 	"gorm.io/gorm"
 )
@@ -10,6 +11,7 @@ type Repository interface {
 	// Connection
 	CreateConnection(ctx context.Context, conn *IntegrationConnection) error
 	GetConnection(ctx context.Context, id string) (*IntegrationConnection, error)
+	GetConnectionByProvider(ctx context.Context, provider string) (*IntegrationConnection, error)
 	ListConnections(ctx context.Context) ([]IntegrationConnection, error)
 	UpdateConnection(ctx context.Context, conn *IntegrationConnection) error
 	DeleteConnection(ctx context.Context, id string) error
@@ -21,7 +23,9 @@ type Repository interface {
 
 	// Webhook Delivery
 	CreateWebhookDelivery(ctx context.Context, delivery *WebhookDelivery) error
+	GetWebhookDelivery(ctx context.Context, id string) (*WebhookDelivery, error)
 	UpdateWebhookDelivery(ctx context.Context, delivery *WebhookDelivery) error
+	ListPendingWebhookDeliveries(ctx context.Context, before time.Time) ([]WebhookDelivery, error)
 
 	// Event Subscription
 	CreateSubscription(ctx context.Context, sub *EventSubscription) error
@@ -30,6 +34,12 @@ type Repository interface {
 	// OAuth Token
 	SaveOAuthToken(ctx context.Context, token *OAuthToken) error
 	GetOAuthToken(ctx context.Context, connectionID string) (*OAuthToken, error)
+
+	// OAuth State (authorization-code + PKCE flow)
+	CreateOAuthState(ctx context.Context, state *OAuthState) error
+	GetOAuthStateByState(ctx context.Context, state string) (*OAuthState, error)
+	MarkOAuthStateConsumed(ctx context.Context, state string) error
+	DeleteExpiredOAuthStates(ctx context.Context, before time.Time) error
 
 	// Health
 	RecordHealth(ctx context.Context, health *IntegrationHealth) error
@@ -53,6 +63,14 @@ func (r *repository) CreateConnection(ctx context.Context, conn *IntegrationConn
 func (r *repository) GetConnection(ctx context.Context, id string) (*IntegrationConnection, error) {
 	var conn IntegrationConnection
 	if err := r.db.WithContext(ctx).Where("id = ?", id).First(&conn).Error; err != nil {
+		return nil, err
+	}
+	return &conn, nil
+}
+
+func (r *repository) GetConnectionByProvider(ctx context.Context, provider string) (*IntegrationConnection, error) {
+	var conn IntegrationConnection
+	if err := r.db.WithContext(ctx).Where("provider = ?", provider).Order("created_at desc").First(&conn).Error; err != nil {
 		return nil, err
 	}
 	return &conn, nil
@@ -106,8 +124,29 @@ func (r *repository) CreateWebhookDelivery(ctx context.Context, delivery *Webhoo
 	return r.db.WithContext(ctx).Create(delivery).Error
 }
 
+func (r *repository) GetWebhookDelivery(ctx context.Context, id string) (*WebhookDelivery, error) {
+	var delivery WebhookDelivery
+	if err := r.db.WithContext(ctx).Where("id = ?", id).First(&delivery).Error; err != nil {
+		return nil, err
+	}
+	return &delivery, nil
+}
+
 func (r *repository) UpdateWebhookDelivery(ctx context.Context, delivery *WebhookDelivery) error {
 	return r.db.WithContext(ctx).Save(delivery).Error
+}
+
+func (r *repository) ListPendingWebhookDeliveries(ctx context.Context, before time.Time) ([]WebhookDelivery, error) {
+	var deliveries []WebhookDelivery
+	if err := r.db.WithContext(ctx).
+		Where(
+			"(status = ? AND attempt = 0) OR (status = ? AND (next_retry_at IS NULL OR next_retry_at <= ?))",
+			"pending", "failed", before,
+		).
+		Find(&deliveries).Error; err != nil {
+		return nil, err
+	}
+	return deliveries, nil
 }
 
 // Event Subscription
@@ -136,6 +175,28 @@ func (r *repository) GetOAuthToken(ctx context.Context, connectionID string) (*O
 		return nil, err
 	}
 	return &token, nil
+}
+
+// OAuth State
+
+func (r *repository) CreateOAuthState(ctx context.Context, state *OAuthState) error {
+	return r.db.WithContext(ctx).Create(state).Error
+}
+
+func (r *repository) GetOAuthStateByState(ctx context.Context, state string) (*OAuthState, error) {
+	var s OAuthState
+	if err := r.db.WithContext(ctx).Where("state = ?", state).First(&s).Error; err != nil {
+		return nil, err
+	}
+	return &s, nil
+}
+
+func (r *repository) MarkOAuthStateConsumed(ctx context.Context, state string) error {
+	return r.db.WithContext(ctx).Model(&OAuthState{}).Where("state = ?", state).Update("consumed", true).Error
+}
+
+func (r *repository) DeleteExpiredOAuthStates(ctx context.Context, before time.Time) error {
+	return r.db.WithContext(ctx).Where("expires_at < ?", before).Delete(&OAuthState{}).Error
 }
 
 // Health

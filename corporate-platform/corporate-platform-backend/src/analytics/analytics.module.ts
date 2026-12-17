@@ -1,5 +1,7 @@
 import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
+import { WebhooksModule } from '../webhooks/webhooks.module';
+import { SorobanModule } from '../stellar/soroban/soroban.module';
 import { AnalyticsService } from './analytics.service';
 import { AnalyticsController } from './analytics.controller';
 
@@ -14,6 +16,8 @@ import { TimelineService } from './services/timeline.service';
 
 import { PrismaService } from '../shared/database/prisma.service';
 import { CacheModule } from '../cache/cache.module';
+import { EventBusModule } from '../event-bus/event-bus.module';
+import { DashboardCacheInvalidationListener } from './services/dashboard-cache-invalidation.listener';
 
 import { RetirementAggregationService } from './services/retirement-aggregation.service';
 import { RetirementAggregationHandler } from './services/retirement-aggregation.handler';
@@ -26,6 +30,9 @@ import { WebhookDispatcherService } from '../webhooks/services/webhook-dispatche
 @Module({
   imports: [
     CacheModule,
+    WebhooksModule,
+    SorobanModule,
+    EventBusModule,
     MongooseModule.forFeature([
       { name: RetirementAggregation.name, schema: RetirementAggregationSchema },
     ]),
@@ -44,6 +51,7 @@ import { WebhookDispatcherService } from '../webhooks/services/webhook-dispatche
     PrismaService,
     RetirementAggregationService,
     RetirementAggregationHandler,
+    DashboardCacheInvalidationListener,
   ],
   exports: [AnalyticsService],
 })

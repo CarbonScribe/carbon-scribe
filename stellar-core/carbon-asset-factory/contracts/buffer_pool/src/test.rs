@@ -1,7 +1,7 @@
 #![cfg(test)]
 
 use crate::{BufferPoolContract, BufferPoolContractClient};
-use soroban_sdk::{testutils::Address as _, Address, Env, String};
+use soroban_sdk::{testutils::Address as _, testutils::Events as _, Address, Env, String};
 
 // A mock contract to handle the cross-contract "transfer" call
 #[soroban_sdk::contract]
@@ -48,6 +48,19 @@ fn test_initialize() {
 
     let tvl = client.get_total_value_locked();
     assert_eq!(tvl, 0);
+}
+
+#[test]
+fn test_initialize_requires_admin_auth() {
+    let env = Env::default();
+    let admin = Address::generate(&env);
+    let governance = Address::generate(&env);
+    let carbon_contract = env.register(MockAssetContract, ());
+    let client = BufferPoolContractClient::new(&env, &env.register(BufferPoolContract, ()));
+
+    let result = client.try_initialize(&admin, &governance, &carbon_contract, &500);
+
+    assert!(result.is_err());
 }
 
 #[test]
@@ -257,4 +270,159 @@ fn test_set_replenishment_rate() {
     // Using try_ variant returns the Result type required to test cleanly for Ok status
     let result = client.try_set_replenishment_rate(&governance, &1000);
     assert!(result.is_ok());
+}
+
+#[test]
+fn test_withdraw_underflow() {
+    let (env, admin, governance, carbon_contract, client) = setup_test_env();
+
+    client.initialize(&admin, &governance, &carbon_contract, &500);
+
+    let project_id = String::from_str(&env, "PROJECT-001");
+    client.deposit(&admin, &1, &project_id);
+
+    env.as_contract(&client.address, || {
+        crate::storage::set_total_value_locked(&env, 0);
+    });
+
+    let result = client.try_withdraw_to_replace(&governance, &1, &999);
+    assert_eq!(result, Err(Ok(crate::Error::ArithmeticOverflow)));
+}
+
+#[test]
+fn test_pause_by_non_governance_fails() {
+    let (_, admin, governance, carbon_contract, client) = setup_test_env();
+
+    client.initialize(&admin, &governance, &carbon_contract, &500);
+
+    // admin is not governance, so pause() must be rejected.
+    let result = client.try_pause(&admin);
+    assert_eq!(result, Err(Ok(crate::Error::Unauthorized)));
+    assert!(!client.is_paused());
+}
+
+#[test]
+fn test_unpause_by_non_governance_fails() {
+    let (_, admin, governance, carbon_contract, client) = setup_test_env();
+
+    client.initialize(&admin, &governance, &carbon_contract, &500);
+    client.pause(&governance);
+
+    let result = client.try_unpause(&admin);
+    assert_eq!(result, Err(Ok(crate::Error::Unauthorized)));
+    assert!(client.is_paused());
+}
+
+#[test]
+fn test_pause_by_governance_blocks_deposit_withdraw_and_auto_deposit() {
+    let (env, admin, governance, carbon_contract, client) = setup_test_env();
+
+    client.initialize(&admin, &governance, &carbon_contract, &500);
+
+    let project_id = String::from_str(&env, "PROJECT-001");
+    client.deposit(&admin, &1, &project_id);
+
+    client.pause(&governance);
+    assert!(client.is_paused());
+
+    let deposit_result = client.try_deposit(&admin, &2, &project_id);
+    assert_eq!(deposit_result, Err(Ok(crate::Error::ContractPaused)));
+
+    let withdraw_result = client.try_withdraw_to_replace(&governance, &1, &999);
+    assert_eq!(withdraw_result, Err(Ok(crate::Error::ContractPaused)));
+
+    let auto_deposit_result = client.try_auto_deposit(&carbon_contract, &20, &project_id, &20);
+    assert_eq!(auto_deposit_result, Err(Ok(crate::Error::ContractPaused)));
+
+    // Pausing must not touch already-stored custody records or TVL accounting.
+    assert!(client.is_token_in_pool(&1));
+    assert_eq!(client.get_total_value_locked(), 1);
+}
+
+#[test]
+fn test_unpause_restores_normal_operation() {
+    let (env, admin, governance, carbon_contract, client) = setup_test_env();
+
+    client.initialize(&admin, &governance, &carbon_contract, &500);
+    client.pause(&governance);
+
+    let project_id = String::from_str(&env, "PROJECT-001");
+    let paused_result = client.try_deposit(&admin, &1, &project_id);
+    assert_eq!(paused_result, Err(Ok(crate::Error::ContractPaused)));
+
+    client.unpause(&governance);
+    assert!(!client.is_paused());
+
+    client.deposit(&admin, &1, &project_id);
+    assert!(client.is_token_in_pool(&1));
+}
+
+#[test]
+fn test_view_functions_callable_while_paused() {
+    let (env, admin, governance, carbon_contract, client) = setup_test_env();
+
+    client.initialize(&admin, &governance, &carbon_contract, &500);
+
+    let project_id = String::from_str(&env, "PROJECT-001");
+    client.deposit(&admin, &1, &project_id);
+
+    client.pause(&governance);
+
+    // View-only functions remain callable regardless of pause state.
+    assert_eq!(client.get_total_value_locked(), 1);
+    assert!(client.get_custody_record(&1).is_some());
+    assert!(client.is_token_in_pool(&1));
+    assert!(client.is_paused());
+}
+
+#[test]
+fn test_deposit_overflow() {
+    let (env, admin, governance, carbon_contract, client) = setup_test_env();
+
+    client.initialize(&admin, &governance, &carbon_contract, &500);
+
+    let project_id = String::from_str(&env, "PROJECT-001");
+    
+    env.as_contract(&client.address, || {
+        crate::storage::set_total_value_locked(&env, i128::MAX);
+    });
+
+    let result = client.try_deposit(&admin, &1, &project_id);
+    assert_eq!(result, Err(Ok(crate::Error::ArithmeticOverflow)));
+}
+
+#[test]
+fn test_set_governance_emits_event_and_rejects_noop() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let gov = Address::generate(&env);
+    let new_gov = Address::generate(&env);
+    let carbon_contract = Address::generate(&env);
+    let contract_id = env.register_contract(None, BufferPoolContract);
+    let client = BufferPoolContractClient::new(&env, &contract_id);
+    client.initialize(&admin, &gov, &carbon_contract, &1000i64);
+
+    // no-op rejected
+    let err = client.try_set_governance_address(&gov, &gov);
+    assert!(err.is_err());
+
+    client.set_governance_address(&gov, &new_gov);
+    let events = env.events().all();
+    assert!(!events.is_empty());
+}
+
+#[test]
+fn test_set_replenishment_rate_emits_event() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let gov = Address::generate(&env);
+    let carbon_contract = Address::generate(&env);
+    let contract_id = env.register_contract(None, BufferPoolContract);
+    let client = BufferPoolContractClient::new(&env, &contract_id);
+    client.initialize(&admin, &gov, &carbon_contract, &1000i64);
+    client.set_replenishment_rate(&gov, &2000i64);
+    let events = env.events().all();
+    assert!(!events.is_empty());
 }

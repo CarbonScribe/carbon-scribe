@@ -1,48 +1,105 @@
 #![no_std]
+
+mod errors;
+mod events;
+mod storage;
 mod test;
 
+pub use errors::AuditTrailError;
+use events::{
+    emit_duplicate_event_submitted, emit_provenance_validation_failed, emit_pruning_event,
+};
+use storage::DataKey;
+
 use soroban_sdk::{
-    contract, contractevent, contractimpl, contracttype, Address, Bytes, BytesN, Env, Map, String, Vec,
+    contract, contractimpl, contracttype, xdr::ToXdr, Address, Bytes, BytesN, Env, Map, String,
+    TryFromVal, Val, Vec,
 };
 
 /// Maximum allowed event payload size in bytes.
 pub const MAX_EVENT_PAYLOAD_SIZE: u32 = 1024;
 
+/// Exact event names accepted by `record_event`.
+pub const CANONICAL_EVENT_TYPES: &[&str] = &[
+    "RETIREMENT",
+    "COMPLIANCE_REPORT",
+    "TARGET_UPDATE",
+    "FRAMEWORK_REGISTRATION",
+    "GHG_CALCULATION",
+    "SBTI_VALIDATION",
+    "CSRD_DISCLOSURE",
+    "CORSIA_SUBMISSION",
+    "CBAM_REPORT",
+    "USER_ACTION",
+    "SYSTEM_CONFIG",
+    "TOKEN_MINTED",
+    "TOKEN_RETIRED",
+];
+
+fn is_canonical_event_type(env: &Env, event_type: &String) -> bool {
+    CANONICAL_EVENT_TYPES
+        .iter()
+        .any(|canonical| event_type == &String::from_str(env, canonical))
+}
+
+/// An immutable audit record stored on-chain.
+///
+/// `emitting_contract` always holds the address of the contract that actually
+/// invoked `record_event()`.  The host-level authorization guarantee
+/// (`caller.require_auth()`) ensures this field can never be a spoofed
+/// identity: only the address that legitimately controls the private key or
+/// contract code can satisfy `require_auth()`.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct AuditEvent {
     pub event_id: BytesN<32>,
     pub timestamp: u64,
     pub event_type: String,
+    /// The **verified** address of the contract that recorded this event.
+    /// Authorization is enforced via `caller.require_auth()` before this field
+    /// is written, making it impossible to store another contract's address
+    /// without that contract's cryptographic authorization.
     pub emitting_contract: Address,
     pub primary_entity_id: String,
     pub secondary_entity_id: Option<String>,
     pub event_data: String,
     pub tx_hash: BytesN<32>,
+    /// Per-contract sequence number mixed into the event ID. `None` for
+    /// records written before nonce-based IDs were introduced.
+    pub event_nonce: Option<u64>,
+    /// Event ID of the preceding event in the global audit stream, if any.
+    /// `None` when no prior chain tip exists (the first event in that chain).
+    pub prev_event_hash: Option<BytesN<32>>,
 }
 
-#[derive(Clone)]
-#[contracttype]
-pub enum DataKey {
-    Admin,
-    AuthorizedEmitters,
-    Events(BytesN<32>),
-    EntityIndex(String),
-    TypeTimeIndex((String, u64)),
-    ContractIndex(Address),
-    RetentionPeriod,
-    ActiveDays,
-    AllEventsIndex(u64),
-    TotalEventCount,
-    TotalEventBytes,
-}
-
-#[contractevent]
+/// The pre-chain event schema, used only to keep already-persisted events
+/// readable when the contract is upgraded.
+#[contracttype(export = false)]
 #[derive(Clone, Debug, PartialEq)]
-pub struct PruningEvent {
-    pub pruned_count: u32,
-    pub pruned_bytes: u64,
-    pub timestamp: u64,
+struct LegacyAuditEvent {
+    event_id: BytesN<32>,
+    timestamp: u64,
+    event_type: String,
+    emitting_contract: Address,
+    primary_entity_id: String,
+    secondary_entity_id: Option<String>,
+    event_data: String,
+    tx_hash: BytesN<32>,
+}
+
+/// The chain-linked event schema written before event nonces were introduced.
+#[contracttype(export = false)]
+#[derive(Clone, Debug, PartialEq)]
+struct LegacyChainedAuditEvent {
+    event_id: BytesN<32>,
+    timestamp: u64,
+    event_type: String,
+    emitting_contract: Address,
+    primary_entity_id: String,
+    secondary_entity_id: Option<String>,
+    event_data: String,
+    tx_hash: BytesN<32>,
+    prev_event_hash: Option<BytesN<32>>,
 }
 
 #[contract]
@@ -50,9 +107,14 @@ pub struct AuditTrailContract;
 
 #[contractimpl]
 impl AuditTrailContract {
-    pub fn initialize(env: Env, admin: Address) {
+    // -------------------------------------------------------------------------
+    // Lifecycle
+    // -------------------------------------------------------------------------
+
+    /// Initialise the contract.  Must be called exactly once.
+    pub fn initialize(env: Env, admin: Address) -> Result<(), AuditTrailError> {
         if env.storage().instance().has(&DataKey::Admin) {
-            panic!("Already initialized");
+            return Err(AuditTrailError::AlreadyInitialized);
         }
         env.storage().instance().set(&DataKey::Admin, &admin);
 
@@ -61,131 +123,279 @@ impl AuditTrailContract {
             .instance()
             .set(&DataKey::AuthorizedEmitters, &empty_emitters);
 
-        env.storage().instance().set(&DataKey::TotalEventCount, &0u32);
-        env.storage().instance().set(&DataKey::TotalEventBytes, &0u64);
+        env.storage()
+            .instance()
+            .set(&DataKey::TotalEventCount, &0u32);
+        env.storage()
+            .instance()
+            .set(&DataKey::TotalEventBytes, &0u64);
+        env.storage().instance().set(&DataKey::EventNonce, &0u64);
 
         let empty_days: Vec<u64> = Vec::new(&env);
-        env.storage().instance().set(&DataKey::ActiveDays, &empty_days);
+        env.storage()
+            .instance()
+            .set(&DataKey::ActiveDays, &empty_days);
 
-        env.storage().instance().set(&DataKey::RetentionPeriod, &(90u64 * 86400u64));
+        env.storage()
+            .instance()
+            .set(&DataKey::RetentionPeriod, &(90u64 * 86400u64));
+
         Self::extend_instance_ttl(&env);
+        Ok(())
     }
 
-    pub fn authorize_emitter(env: Env, emitter: Address) {
-        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+    // -------------------------------------------------------------------------
+    // Authorization management (admin only)
+    // -------------------------------------------------------------------------
+
+    /// Add a contract to the authorized-emitters allowlist.
+    pub fn authorize_emitter(env: Env, emitter: Address) -> Result<(), AuditTrailError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(AuditTrailError::NotInitialized)?;
         admin.require_auth();
 
         let mut emitters: Map<Address, bool> = env
             .storage()
             .instance()
             .get(&DataKey::AuthorizedEmitters)
-            .unwrap();
+            .ok_or(AuditTrailError::NotInitialized)?;
         emitters.set(emitter.clone(), true);
         env.storage()
             .instance()
             .set(&DataKey::AuthorizedEmitters, &emitters);
         Self::extend_instance_ttl(&env);
+        Ok(())
     }
 
-    pub fn revoke_emitter(env: Env, emitter: Address) {
-        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+    /// Remove a contract from the authorized-emitters allowlist.
+    pub fn revoke_emitter(env: Env, emitter: Address) -> Result<(), AuditTrailError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(AuditTrailError::NotInitialized)?;
         admin.require_auth();
 
         let mut emitters: Map<Address, bool> = env
             .storage()
             .instance()
             .get(&DataKey::AuthorizedEmitters)
-            .unwrap();
+            .ok_or(AuditTrailError::NotInitialized)?;
         emitters.set(emitter.clone(), false);
         env.storage()
             .instance()
             .set(&DataKey::AuthorizedEmitters, &emitters);
         Self::extend_instance_ttl(&env);
+        Ok(())
     }
 
-    pub fn is_authorized(env: Env, emitter: Address) -> bool {
+    /// Return whether `emitter` is currently on the authorized-emitters
+    /// allowlist.
+    pub fn is_authorized(env: Env, emitter: Address) -> Result<bool, AuditTrailError> {
         let emitters: Map<Address, bool> = env
             .storage()
             .instance()
             .get(&DataKey::AuthorizedEmitters)
-            .unwrap();
-        emitters.get(emitter).unwrap_or(false)
+            .ok_or(AuditTrailError::NotInitialized)?;
+        Ok(emitters.get(emitter).unwrap_or(false))
     }
 
-    #[allow(unused_variables)]
+    // -------------------------------------------------------------------------
+    // Event recording — caller-provenance model
+    // -------------------------------------------------------------------------
+
+    /// Record an audit event.
+    ///
+    /// # Provenance model
+    ///
+    /// The identity of the caller is established and enforced through the
+    /// Soroban host-level authorization framework.  The caller **must** pass
+    /// its own address as `caller`; the host then validates that `caller`
+    /// legitimately authorized this invocation via `caller.require_auth()`.
+    ///
+    /// **Why this prevents spoofing:** `require_auth()` can only be satisfied
+    /// by the address that owns the corresponding private key or contract code.
+    /// No other contract can pass a foreign address and have `require_auth()`
+    /// succeed for it — the host will panic, reverting the entire transaction.
+    ///
+    /// The two-layer check (allowlist *then* `require_auth`) means:
+    ///  1. Only pre-approved contracts can record events (allowlist).
+    ///  2. A pre-approved contract cannot record events under a different
+    ///     contract's identity (require_auth).
+    ///
+    /// If a caller is not in the allowlist a
+    /// [`ProvenanceValidationFailed`][events::ProvenanceValidationFailed] event
+    /// is emitted before the call reverts, creating a tamper-evident violation
+    /// record.
+    ///
+    /// # Parameters
+    ///
+    /// * `caller`              — The address of the contract calling this
+    ///                           function.  Must equal the actual invoker or
+    ///                           the Soroban host will revert the transaction.
+    /// * `event_type`          — Logical category of the event (e.g. `"TOKEN_MINTED"`).
+    /// * `primary_entity_id`   — The main entity the event relates to.
+    /// * `secondary_entity_id` — Optional secondary entity.
+    /// * `event_data`          — JSON or other structured payload
+    ///                           (≤ `MAX_EVENT_PAYLOAD_SIZE` bytes).
+    /// * `tx_hash`             — The triggering transaction hash (cross-reference only).
+    ///
+    /// # Replay protection / idempotency
+    ///
+    /// Before a nonce is consumed, the call's content fingerprint
+    /// `sha256(emitter ‖ event_type ‖ primary_entity_id ‖ secondary_entity_id
+    /// ‖ event_data ‖ tx_hash)` is looked up. If that exact content from that
+    /// emitter has already been recorded (and not yet pruned), the call is an
+    /// idempotent success: it returns the **original** event ID, writes
+    /// nothing, does not advance the nonce or chain tip, and leaves
+    /// `get_event_count` / `get_total_storage_bytes` unchanged. A `dup_evt`
+    /// event is published for monitoring. Emitters can therefore safely retry
+    /// after an ambiguous failure. Changing any fingerprinted field (e.g. a
+    /// different `tx_hash`) records a new, separate event.
+    ///
+    /// # Returns
+    ///
+    /// The unique 32-byte event ID derived from `sha256(tx_hash ‖ timestamp ‖ nonce ‖ prev_event_hash)`,
+    /// omitting `prev_event_hash` for the first event — or, for a replay, the
+    /// ID of the event originally recorded for the same content.
     pub fn record_event(
         env: Env,
+        caller: Address,
         event_type: String,
         primary_entity_id: String,
         secondary_entity_id: Option<String>,
         event_data: String,
         tx_hash: BytesN<32>,
-    ) -> BytesN<32> {
-        panic!("Use record_event_auth instead");
-    }
+    ) -> Result<BytesN<32>, AuditTrailError> {
+        if !is_canonical_event_type(&env, &event_type) {
+            return Err(AuditTrailError::UnknownEventType);
+        }
 
-    pub fn record_event_auth(
-        env: Env,
-        emitter: Address,
-        event_type: String,
-        primary_entity_id: String,
-        secondary_entity_id: Option<String>,
-        event_data: String,
-        tx_hash: BytesN<32>,
-    ) -> BytesN<32> {
-        emitter.require_auth();
-
+        // Step 1: verify caller is in the authorized-emitters allowlist.
+        // Check this BEFORE require_auth so we can emit a provenance-failure
+        // event when rejecting, creating a tamper-evident violation record.
         let emitters: Map<Address, bool> = env
             .storage()
             .instance()
             .get(&DataKey::AuthorizedEmitters)
-            .unwrap();
-        if !emitters.get(emitter.clone()).unwrap_or(false) {
-            panic!("Emitter not authorized");
+            .ok_or(AuditTrailError::NotInitialized)?;
+
+        if !emitters.get(caller.clone()).unwrap_or(false) {
+            // Emit the violation before returning the error so the event is
+            // flushed to the transaction's event stream even though the call
+            // reverts.
+            emit_provenance_validation_failed(&env, caller, event_type);
+            return Err(AuditTrailError::EmitterNotAuthorized);
         }
 
+        // Step 2: enforce caller identity via host-level auth.
+        // The Soroban host validates that `caller` legitimately authorized
+        // this call.  Any attempt to pass a different address here will cause
+        // the host to panic, reverting the transaction.
+        caller.require_auth();
+
+        // Validate payload size.
         let payload_bytes = event_data.len();
         if payload_bytes > MAX_EVENT_PAYLOAD_SIZE {
-            panic!(
-                "Event payload exceeds maximum allowed size of {} bytes",
-                MAX_EVENT_PAYLOAD_SIZE
-            );
+            return Err(AuditTrailError::PayloadTooLarge);
+        }
+
+        // Replay protection: identical content from the same emitter is an
+        // idempotent success returning the original ID. This check runs
+        // before the nonce is read, so replays never consume a nonce.
+        let fingerprint = Self::derive_fingerprint(
+            &env,
+            &caller,
+            &event_type,
+            &primary_entity_id,
+            secondary_entity_id.as_ref(),
+            &event_data,
+            &tx_hash,
+        );
+        let fingerprint_key = DataKey::Fingerprint(fingerprint.clone());
+        if let Some(existing_id) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, BytesN<32>>(&fingerprint_key)
+        {
+            // A fingerprint whose event has already disappeared (e.g. its
+            // entry was archived) is stale; fall through and record afresh.
+            if env
+                .storage()
+                .persistent()
+                .has(&DataKey::Events(existing_id.clone()))
+            {
+                emit_duplicate_event_submitted(&env, existing_id.clone(), fingerprint, caller);
+                return Ok(existing_id);
+            }
         }
 
         let timestamp = env.ledger().timestamp();
+        let prev_event_hash: Option<BytesN<32>> = env.storage().instance().get(&DataKey::ChainTip);
+        let event_nonce: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::EventNonce)
+            .unwrap_or(0);
+        let next_event_nonce = event_nonce
+            .checked_add(1)
+            .ok_or(AuditTrailError::EventNonceExhausted)?;
 
-        let mut hash_payload = Bytes::new(&env);
-        hash_payload.append(&Bytes::from_slice(&env, &tx_hash.to_array()));
-        hash_payload.append(&Bytes::from_slice(&env, &timestamp.to_be_bytes()));
+        // The nonce guarantees a new ID for every successful call, while the
+        // predecessor also binds each event into the global audit chain.
+        let event_id = Self::derive_event_id(
+            &env,
+            &tx_hash,
+            timestamp,
+            event_nonce,
+            prev_event_hash.as_ref(),
+        );
+        let event_key = DataKey::Events(event_id.clone());
+        if env.storage().persistent().has(&event_key) {
+            return Err(AuditTrailError::EventIdCollision);
+        }
 
-        let event_id: BytesN<32> = env.crypto().sha256(&hash_payload).into();
+        let event_size = 32u64
+            + 8
+            + 8
+            + event_type.len() as u64
+            + 32
+            + primary_entity_id.len() as u64
+            + secondary_entity_id
+                .as_ref()
+                .map(|s| s.len() as u64)
+                .unwrap_or(0)
+            + event_data.len() as u64
+            + 32
+            + prev_event_hash.as_ref().map(|_| 32u64).unwrap_or(0);
 
-        let event_size = 32 + 8 
-            + event_type.len() as u64 
-            + 32 
-            + primary_entity_id.len() as u64 
-            + secondary_entity_id.as_ref().map(|s| s.len() as u64).unwrap_or(0) 
-            + event_data.len() as u64 
-            + 32;
-
+        // Build the event — `emitting_contract` is the auth-verified caller,
+        // never an unauthenticated parameter.
         let event = AuditEvent {
             event_id: event_id.clone(),
             timestamp,
             event_type: event_type.clone(),
-            emitting_contract: emitter.clone(),
+            emitting_contract: caller.clone(),
             primary_entity_id: primary_entity_id.clone(),
             secondary_entity_id: secondary_entity_id.clone(),
             event_data,
             tx_hash,
+            event_nonce: Some(event_nonce),
+            prev_event_hash: prev_event_hash.clone(),
         };
 
-        let event_key = DataKey::Events(event_id.clone());
-        env.storage()
-            .persistent()
-            .set(&event_key, &event);
-        
+        // Persist event.
+        env.storage().persistent().set(&event_key, &event);
         Self::extend_key_ttl(&env, &event_key, timestamp);
 
+        // Record the content fingerprint so replays resolve to this event.
+        env.storage().persistent().set(&fingerprint_key, &event_id);
+        Self::extend_key_ttl(&env, &fingerprint_key, timestamp);
+
+        // Update entity index.
         let entity_key = DataKey::EntityIndex(primary_entity_id.clone());
         let mut entity_events: Vec<BytesN<32>> = env
             .storage()
@@ -196,6 +406,7 @@ impl AuditTrailContract {
         env.storage().persistent().set(&entity_key, &entity_events);
         Self::extend_key_ttl(&env, &entity_key, timestamp);
 
+        // Update type-time index.
         let day_timestamp = timestamp / 86400 * 86400;
         let type_time_key = DataKey::TypeTimeIndex((event_type.clone(), day_timestamp));
         let mut type_time_events: Vec<BytesN<32>> = env
@@ -209,7 +420,8 @@ impl AuditTrailContract {
             .set(&type_time_key, &type_time_events);
         Self::extend_key_ttl(&env, &type_time_key, timestamp);
 
-        let contract_key = DataKey::ContractIndex(emitter.clone());
+        // Update contract (caller) index.
+        let contract_key = DataKey::ContractIndex(caller.clone());
         let mut contract_events: Vec<BytesN<32>> = env
             .storage()
             .persistent()
@@ -221,12 +433,13 @@ impl AuditTrailContract {
             .set(&contract_key, &contract_events);
         Self::extend_key_ttl(&env, &contract_key, timestamp);
 
+        // Track active days for the pruner.
         let active_days: Vec<u64> = env
             .storage()
             .instance()
             .get(&DataKey::ActiveDays)
             .unwrap_or_else(|| Vec::new(&env));
-        
+
         let mut has_day = false;
         for d in active_days.iter() {
             if d == day_timestamp {
@@ -237,9 +450,12 @@ impl AuditTrailContract {
         if !has_day {
             let mut active_days_mut = active_days.clone();
             active_days_mut.push_back(day_timestamp);
-            env.storage().instance().set(&DataKey::ActiveDays, &active_days_mut);
+            env.storage()
+                .instance()
+                .set(&DataKey::ActiveDays, &active_days_mut);
         }
 
+        // Update global day-events index.
         let day_events_key = DataKey::AllEventsIndex(day_timestamp);
         let mut day_events: Vec<BytesN<32>> = env
             .storage()
@@ -250,37 +466,107 @@ impl AuditTrailContract {
         env.storage().persistent().set(&day_events_key, &day_events);
         Self::extend_key_ttl(&env, &day_events_key, timestamp);
 
+        // Update global counters.
         let total_count: u32 = env
             .storage()
             .instance()
             .get(&DataKey::TotalEventCount)
             .unwrap_or(0);
-        env.storage().instance().set(&DataKey::TotalEventCount, &(total_count + 1));
+        env.storage()
+            .instance()
+            .set(&DataKey::TotalEventCount, &(total_count + 1));
 
         let total_bytes: u64 = env
             .storage()
             .instance()
             .get(&DataKey::TotalEventBytes)
             .unwrap_or(0);
-        env.storage().instance().set(&DataKey::TotalEventBytes, &(total_bytes + event_size));
+        env.storage()
+            .instance()
+            .set(&DataKey::TotalEventBytes, &(total_bytes + event_size));
+
+        // Advance the global chain only after the event and its indexes have
+        // been written. Soroban rolls all writes back if this invocation fails.
+        env.storage()
+            .instance()
+            .set(&DataKey::EventNonce, &next_event_nonce);
+        env.storage().instance().set(&DataKey::ChainTip, &event_id);
 
         Self::extend_instance_ttl(&env);
 
-        event_id
+        Ok(event_id)
     }
+
+    // -------------------------------------------------------------------------
+    // Queries
+    // -------------------------------------------------------------------------
 
     pub fn get_event(env: Env, event_id: BytesN<32>) -> Option<AuditEvent> {
         let key = DataKey::Events(event_id.clone());
-        if let Some(event) = env
-            .storage()
-            .persistent()
-            .get::<DataKey, AuditEvent>(&key)
-        {
+        if let Some(event) = Self::get_event_from_storage(&env, &event_id) {
             Self::extend_key_ttl(&env, &key, event.timestamp);
             Some(event)
         } else {
             None
         }
+    }
+
+    /// Return the event ID of the most recently recorded event, if any.
+    pub fn get_chain_tip(env: Env) -> Option<BytesN<32>> {
+        env.storage().instance().get(&DataKey::ChainTip)
+    }
+
+    /// Verify that the supplied events exist and form a valid ordered chain
+    /// segment.
+    ///
+    /// The first event is the segment's anchor: its predecessor may be outside
+    /// the supplied list. Every subsequent event must point to the prior
+    /// supplied event, and each event ID is recomputed from its transaction
+    /// hash, timestamp, stored nonce (for new events), and predecessor hash.
+    /// To verify from the start of the chain, include the first (unlinked)
+    /// event in the list. A missing event, skipped link, reordered ID, or
+    /// inconsistent event hash returns `false`.
+    pub fn verify_chain_segment(env: Env, event_ids: Vec<BytesN<32>>) -> bool {
+        let mut previous_event_id: Option<BytesN<32>> = None;
+
+        for event_id in event_ids.iter() {
+            let Some(event) = Self::get_event_from_storage(&env, &event_id) else {
+                return false;
+            };
+
+            if event.event_id != event_id {
+                return false;
+            }
+
+            if let Some(previous_id) = previous_event_id.as_ref() {
+                if event.prev_event_hash.as_ref() != Some(previous_id) {
+                    return false;
+                }
+            }
+
+            let expected_event_id = match event.event_nonce {
+                Some(nonce) => Self::derive_event_id(
+                    &env,
+                    &event.tx_hash,
+                    event.timestamp,
+                    nonce,
+                    event.prev_event_hash.as_ref(),
+                ),
+                None => Self::derive_legacy_event_id(
+                    &env,
+                    &event.tx_hash,
+                    event.timestamp,
+                    event.prev_event_hash.as_ref(),
+                ),
+            };
+            if expected_event_id != event_id {
+                return false;
+            }
+
+            previous_event_id = Some(event_id);
+        }
+
+        true
     }
 
     pub fn get_events_by_entity(env: Env, entity_id: String) -> Vec<AuditEvent> {
@@ -292,11 +578,7 @@ impl AuditTrailContract {
             .unwrap_or_else(|| Vec::new(&env));
         let mut events = Vec::new(&env);
         for id in event_ids.iter() {
-            if let Some(e) = env
-                .storage()
-                .persistent()
-                .get::<DataKey, AuditEvent>(&DataKey::Events(id.clone()))
-            {
+            if let Some(e) = Self::get_event_from_storage(&env, &id) {
                 Self::extend_key_ttl(&env, &DataKey::Events(id.clone()), e.timestamp);
                 Self::extend_key_ttl(&env, &entity_key, e.timestamp);
                 events.push_back(e);
@@ -328,11 +610,7 @@ impl AuditTrailContract {
 
         for i in start..end {
             let id = event_ids.get(i).unwrap();
-            if let Some(e) = env
-                .storage()
-                .persistent()
-                .get::<DataKey, AuditEvent>(&DataKey::Events(id.clone()))
-            {
+            if let Some(e) = Self::get_event_from_storage(&env, &id) {
                 Self::extend_key_ttl(&env, &DataKey::Events(id.clone()), e.timestamp);
                 Self::extend_key_ttl(&env, &entity_key, e.timestamp);
                 events.push_back(e);
@@ -355,11 +633,7 @@ impl AuditTrailContract {
             .unwrap_or_else(|| Vec::new(&env));
         let mut events = Vec::new(&env);
         for id in event_ids.iter() {
-            if let Some(e) = env
-                .storage()
-                .persistent()
-                .get::<DataKey, AuditEvent>(&DataKey::Events(id.clone()))
-            {
+            if let Some(e) = Self::get_event_from_storage(&env, &id) {
                 Self::extend_key_ttl(&env, &DataKey::Events(id.clone()), e.timestamp);
                 Self::extend_key_ttl(&env, &type_time_key, e.timestamp);
                 events.push_back(e);
@@ -377,11 +651,7 @@ impl AuditTrailContract {
             .unwrap_or_else(|| Vec::new(&env));
         let mut events = Vec::new(&env);
         for id in event_ids.iter() {
-            if let Some(e) = env
-                .storage()
-                .persistent()
-                .get::<DataKey, AuditEvent>(&DataKey::Events(id.clone()))
-            {
+            if let Some(e) = Self::get_event_from_storage(&env, &id) {
                 Self::extend_key_ttl(&env, &DataKey::Events(id.clone()), e.timestamp);
                 Self::extend_key_ttl(&env, &contract_key, e.timestamp);
                 events.push_back(e);
@@ -390,19 +660,44 @@ impl AuditTrailContract {
         events
     }
 
-    pub fn set_retention_period(env: Env, period_secs: u64) {
-        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+    // -------------------------------------------------------------------------
+    // Retention & pruning
+    // -------------------------------------------------------------------------
+
+    pub fn set_retention_period(env: Env, period_secs: u64) -> Result<(), AuditTrailError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(AuditTrailError::NotInitialized)?;
         admin.require_auth();
-        env.storage().instance().set(&DataKey::RetentionPeriod, &period_secs);
+        env.storage()
+            .instance()
+            .set(&DataKey::RetentionPeriod, &period_secs);
         Self::extend_instance_ttl(&env);
+        Ok(())
     }
 
     pub fn get_retention_period(env: Env) -> u64 {
         Self::get_retention_period_internal(&env)
     }
 
-    pub fn prune_old_events(env: Env) -> u32 {
-        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+    /// Prune events that have exceeded the retention period.
+    ///
+    /// Only the admin may call this function. Emits a [`PruningEvent`] if any
+    /// events are removed. Pruning does not rewind, repair, or recompute the
+    /// global chain tip: later events continue to reference their original
+    /// predecessor. A verification request spanning a pruned event will fail
+    /// because that event is no longer available; a segment beginning after
+    /// pruning can verify only its internal links, not its connection to the
+    /// pruned history. This loss of historical verifiability is an intentional
+    /// retention tradeoff.
+    pub fn prune_old_events(env: Env) -> Result<u32, AuditTrailError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(AuditTrailError::NotInitialized)?;
         admin.require_auth();
 
         let retention_period = Self::get_retention_period_internal(&env);
@@ -427,11 +722,8 @@ impl AuditTrailContract {
                     .get::<DataKey, Vec<BytesN<32>>>(&day_events_key)
                 {
                     for event_id in event_ids.iter() {
-                        if let Some(event) = env
-                            .storage()
-                            .persistent()
-                            .get::<DataKey, AuditEvent>(&DataKey::Events(event_id.clone()))
-                        {
+                        if let Some(event) = Self::get_event_from_storage(&env, &event_id) {
+                            // Remove from entity index.
                             let entity_key = DataKey::EntityIndex(event.primary_entity_id.clone());
                             if let Some(mut entity_events) = env
                                 .storage()
@@ -448,7 +740,9 @@ impl AuditTrailContract {
                                 }
                             }
 
-                            let type_time_key = DataKey::TypeTimeIndex((event.event_type.clone(), day));
+                            // Remove from type-time index.
+                            let type_time_key =
+                                DataKey::TypeTimeIndex((event.event_type.clone(), day));
                             if let Some(mut type_time_events) = env
                                 .storage()
                                 .persistent()
@@ -459,12 +753,16 @@ impl AuditTrailContract {
                                     if type_time_events.is_empty() {
                                         env.storage().persistent().remove(&type_time_key);
                                     } else {
-                                        env.storage().persistent().set(&type_time_key, &type_time_events);
+                                        env.storage()
+                                            .persistent()
+                                            .set(&type_time_key, &type_time_events);
                                     }
                                 }
                             }
 
-                            let contract_key = DataKey::ContractIndex(event.emitting_contract.clone());
+                            // Remove from contract (caller) index.
+                            let contract_key =
+                                DataKey::ContractIndex(event.emitting_contract.clone());
                             if let Some(mut contract_events) = env
                                 .storage()
                                 .persistent()
@@ -475,23 +773,55 @@ impl AuditTrailContract {
                                     if contract_events.is_empty() {
                                         env.storage().persistent().remove(&contract_key);
                                     } else {
-                                        env.storage().persistent().set(&contract_key, &contract_events);
+                                        env.storage()
+                                            .persistent()
+                                            .set(&contract_key, &contract_events);
                                     }
                                 }
                             }
 
-                            let event_size = 32 + 8 
-                                + event.event_type.len() as u64 
-                                + 32 
-                                + event.primary_entity_id.len() as u64 
-                                + event.secondary_entity_id.as_ref().map(|s| s.len() as u64).unwrap_or(0) 
-                                + event.event_data.len() as u64 
-                                + 32;
+                            let event_size = 32u64
+                                + 8
+                                + event.event_nonce.map(|_| 8u64).unwrap_or(0)
+                                + event.event_type.len() as u64
+                                + 32
+                                + event.primary_entity_id.len() as u64
+                                + event
+                                    .secondary_entity_id
+                                    .as_ref()
+                                    .map(|s| s.len() as u64)
+                                    .unwrap_or(0)
+                                + event.event_data.len() as u64
+                                + 32
+                                + event.prev_event_hash.as_ref().map(|_| 32u64).unwrap_or(0);
+
+                            // Remove the replay-protection fingerprint, but
+                            // only if it still points at this event.
+                            let fingerprint_key = DataKey::Fingerprint(Self::derive_fingerprint(
+                                &env,
+                                &event.emitting_contract,
+                                &event.event_type,
+                                &event.primary_entity_id,
+                                event.secondary_entity_id.as_ref(),
+                                &event.event_data,
+                                &event.tx_hash,
+                            ));
+                            if env
+                                .storage()
+                                .persistent()
+                                .get::<DataKey, BytesN<32>>(&fingerprint_key)
+                                .as_ref()
+                                == Some(&event_id)
+                            {
+                                env.storage().persistent().remove(&fingerprint_key);
+                            }
 
                             pruned_bytes += event_size;
                             pruned_count += 1;
 
-                            env.storage().persistent().remove(&DataKey::Events(event_id));
+                            env.storage()
+                                .persistent()
+                                .remove(&DataKey::Events(event_id));
                         }
                     }
                     env.storage().persistent().remove(&day_events_key);
@@ -501,7 +831,9 @@ impl AuditTrailContract {
             }
         }
 
-        env.storage().instance().set(&DataKey::ActiveDays, &new_active_days);
+        env.storage()
+            .instance()
+            .set(&DataKey::ActiveDays, &new_active_days);
 
         if pruned_count > 0 {
             let total_count: u32 = env
@@ -509,29 +841,32 @@ impl AuditTrailContract {
                 .instance()
                 .get(&DataKey::TotalEventCount)
                 .unwrap_or(0);
-            let new_total_count = total_count.saturating_sub(pruned_count);
-            env.storage().instance().set(&DataKey::TotalEventCount, &new_total_count);
+            env.storage().instance().set(
+                &DataKey::TotalEventCount,
+                &total_count.saturating_sub(pruned_count),
+            );
 
             let total_bytes: u64 = env
                 .storage()
                 .instance()
                 .get(&DataKey::TotalEventBytes)
                 .unwrap_or(0);
-            let new_total_bytes = total_bytes.saturating_sub(pruned_bytes);
-            env.storage().instance().set(&DataKey::TotalEventBytes, &new_total_bytes);
+            env.storage().instance().set(
+                &DataKey::TotalEventBytes,
+                &total_bytes.saturating_sub(pruned_bytes),
+            );
 
-            PruningEvent {
-                pruned_count,
-                pruned_bytes,
-                timestamp: current_time,
-            }
-            .publish(&env);
+            emit_pruning_event(&env, pruned_count, pruned_bytes);
         }
 
         Self::extend_instance_ttl(&env);
 
-        pruned_count
+        Ok(pruned_count)
     }
+
+    // -------------------------------------------------------------------------
+    // Counters
+    // -------------------------------------------------------------------------
 
     pub fn get_event_count(env: Env) -> u32 {
         env.storage()
@@ -547,6 +882,128 @@ impl AuditTrailContract {
             .unwrap_or(0)
     }
 
+    // -------------------------------------------------------------------------
+    // Private helpers
+    // -------------------------------------------------------------------------
+
+    /// Content fingerprint used for replay protection:
+    /// `sha256(emitter ‖ event_type ‖ primary_entity_id ‖ secondary_entity_id
+    /// ‖ event_data ‖ tx_hash)`.
+    ///
+    /// The emitter is XDR-encoded (self-delimiting), strings are
+    /// length-prefixed and the optional secondary ID carries a presence tag,
+    /// so distinct field splits can never produce the same preimage. The
+    /// ledger timestamp and nonce are deliberately excluded.
+    fn derive_fingerprint(
+        env: &Env,
+        emitter: &Address,
+        event_type: &String,
+        primary_entity_id: &String,
+        secondary_entity_id: Option<&String>,
+        event_data: &String,
+        tx_hash: &BytesN<32>,
+    ) -> BytesN<32> {
+        fn append_str(env: &Env, payload: &mut Bytes, value: &String) {
+            payload.append(&Bytes::from_array(env, &value.len().to_be_bytes()));
+            payload.append(&value.to_bytes());
+        }
+
+        let mut payload = Bytes::new(env);
+        payload.append(&emitter.clone().to_xdr(env));
+        append_str(env, &mut payload, event_type);
+        append_str(env, &mut payload, primary_entity_id);
+        match secondary_entity_id {
+            Some(secondary) => {
+                payload.push_back(1);
+                append_str(env, &mut payload, secondary);
+            }
+            None => payload.push_back(0),
+        }
+        append_str(env, &mut payload, event_data);
+        payload.append(&Bytes::from_array(env, &tx_hash.to_array()));
+        env.crypto().sha256(&payload).into()
+    }
+
+    fn derive_event_id(
+        env: &Env,
+        tx_hash: &BytesN<32>,
+        timestamp: u64,
+        event_nonce: u64,
+        prev_event_hash: Option<&BytesN<32>>,
+    ) -> BytesN<32> {
+        let mut hash_payload = Bytes::new(env);
+        hash_payload.append(&Bytes::from_slice(env, &tx_hash.to_array()));
+        hash_payload.append(&Bytes::from_slice(env, &timestamp.to_be_bytes()));
+        hash_payload.append(&Bytes::from_slice(env, &event_nonce.to_be_bytes()));
+        if let Some(previous_hash) = prev_event_hash {
+            hash_payload.append(&Bytes::from_slice(env, &previous_hash.to_array()));
+        }
+        env.crypto().sha256(&hash_payload).into()
+    }
+
+    fn derive_legacy_event_id(
+        env: &Env,
+        tx_hash: &BytesN<32>,
+        timestamp: u64,
+        prev_event_hash: Option<&BytesN<32>>,
+    ) -> BytesN<32> {
+        let mut hash_payload = Bytes::new(env);
+        hash_payload.append(&Bytes::from_slice(env, &tx_hash.to_array()));
+        hash_payload.append(&Bytes::from_slice(env, &timestamp.to_be_bytes()));
+        if let Some(previous_hash) = prev_event_hash {
+            hash_payload.append(&Bytes::from_slice(env, &previous_hash.to_array()));
+        }
+        env.crypto().sha256(&hash_payload).into()
+    }
+
+    /// Read either the current event schema or the legacy pre-chain schema.
+    /// Older records did not contain `prev_event_hash`; expose them with a
+    /// `None` predecessor without rewriting their stored representation.
+    fn get_event_from_storage(env: &Env, event_id: &BytesN<32>) -> Option<AuditEvent> {
+        let key = DataKey::Events(event_id.clone());
+        let stored: Val = env.storage().persistent().get(&key)?;
+        let stored_map: Map<soroban_sdk::Symbol, Val> = Map::try_from_val(env, &stored).ok()?;
+
+        // Struct maps require an exact key count to decode. Select the schema
+        // before invoking the generated decoder, which otherwise traps on a
+        // legacy map that lacks the newly added field.
+        if stored_map.len() == 10 {
+            return AuditEvent::try_from_val(env, &stored).ok();
+        }
+        if stored_map.len() == 9 {
+            let chained = LegacyChainedAuditEvent::try_from_val(env, &stored).ok()?;
+            return Some(AuditEvent {
+                event_id: chained.event_id,
+                timestamp: chained.timestamp,
+                event_type: chained.event_type,
+                emitting_contract: chained.emitting_contract,
+                primary_entity_id: chained.primary_entity_id,
+                secondary_entity_id: chained.secondary_entity_id,
+                event_data: chained.event_data,
+                tx_hash: chained.tx_hash,
+                event_nonce: None,
+                prev_event_hash: chained.prev_event_hash,
+            });
+        }
+        if stored_map.len() != 8 {
+            return None;
+        }
+
+        let legacy = LegacyAuditEvent::try_from_val(env, &stored).ok()?;
+        Some(AuditEvent {
+            event_id: legacy.event_id,
+            timestamp: legacy.timestamp,
+            event_type: legacy.event_type,
+            emitting_contract: legacy.emitting_contract,
+            primary_entity_id: legacy.primary_entity_id,
+            secondary_entity_id: legacy.secondary_entity_id,
+            event_data: legacy.event_data,
+            tx_hash: legacy.tx_hash,
+            event_nonce: None,
+            prev_event_hash: None,
+        })
+    }
+
     fn get_retention_period_internal(env: &Env) -> u64 {
         env.storage()
             .instance()
@@ -559,7 +1016,7 @@ impl AuditTrailContract {
         let current_time = env.ledger().timestamp();
         if timestamp + retention_period >= current_time {
             let remaining_seconds = (timestamp + retention_period) - current_time;
-            // Convert to ledgers (assume 5s per ledger, round up)
+            // Convert to ledgers (assume 5 s per ledger, round up).
             let mut remaining_ledgers = ((remaining_seconds + 4) / 5) as u32;
             let max_ttl = env.storage().max_ttl();
             if remaining_ledgers > max_ttl {
@@ -573,10 +1030,8 @@ impl AuditTrailContract {
     }
 
     fn extend_instance_ttl(env: &Env) {
-        // Extend instance storage TTL to at least 30 days (518,400 ledgers)
-        // threshold is 29 days (501,120 ledgers)
-        env.storage()
-            .instance()
-            .extend_ttl(501120, 518400);
+        // Keep instance storage alive for at least 30 days (518,400 ledgers).
+        // Bump threshold is 29 days (501,120 ledgers).
+        env.storage().instance().extend_ttl(501120, 518400);
     }
 }

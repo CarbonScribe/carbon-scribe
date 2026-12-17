@@ -1,4 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { randomUUID } from 'crypto';
+import { hostname } from 'os';
 import { PrismaService } from '../../shared/database/prisma.service';
 import { ScheduleService } from './schedule.service';
 import {
@@ -9,16 +11,37 @@ import {
   RetryConfig,
 } from './error-classifier';
 
+/** Default execution lease; must exceed the longest expected single run. */
+export const DEFAULT_SCHEDULE_LEASE_MS = 15 * 60 * 1000;
+
+const unlocked = (now: Date) => ({
+  OR: [{ lockedUntil: null }, { lockedUntil: { lt: now } }],
+});
+
 @Injectable()
 export class ExecutorService {
   private readonly logger = new Logger(ExecutorService.name);
   private readonly retryConfig: RetryConfig = resolveRetryConfig();
+
+  /** Identifies this process in `lockedBy` for operability/debugging. */
+  readonly instanceId = `${hostname()}:${process.pid}:${randomUUID().slice(0, 8)}`;
+
+  private readonly leaseMs =
+    Number(process.env.SCHEDULE_CLAIM_LEASE_MS) || DEFAULT_SCHEDULE_LEASE_MS;
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly scheduleService: ScheduleService,
   ) {}
 
+  /**
+   * Run every due schedule and every due retry **exactly once across all
+   * instances** (#814). Each row is claimed with a conditional `updateMany`
+   * that only succeeds while the row is still due and its lease is free (or
+   * expired); a claim that matches 0 rows means another instance owns it, so
+   * it is skipped. Leases expire on their own if an instance crashes, which
+   * makes the row reclaimable on a later tick.
+   */
   async executeDueSchedules(now: Date = new Date()) {
     const prisma = this.prisma as any;
 
@@ -26,7 +49,10 @@ export class ExecutorService {
       where: {
         isActive: true,
         nextRunDate: { lte: now },
-        OR: [{ endDate: null }, { endDate: { gte: now } }],
+        AND: [
+          { OR: [{ endDate: null }, { endDate: { gte: now } }] },
+          unlocked(now),
+        ],
       },
       orderBy: { nextRunDate: 'asc' },
     } as any)) as any[];
@@ -36,17 +62,33 @@ export class ExecutorService {
         status: 'failed',
         retryCount: { lt: this.retryConfig.maxAttempts },
         nextRetryDate: { lte: now },
+        ...unlocked(now),
       },
       include: { schedule: true },
     } as any)) as any[];
 
     const scheduleResults = [];
+    let skippedClaims = 0;
     for (const schedule of dueSchedules) {
+      if (!(await this.claimSchedule(schedule.id, now, true))) {
+        skippedClaims += 1;
+        continue;
+      }
       scheduleResults.push(await this.executeSchedule(schedule.id, false));
     }
 
     const retryResults = [];
     for (const execution of retriable) {
+      if (!(await this.claimRetry(execution.id, now))) {
+        skippedClaims += 1;
+        continue;
+      }
+      // The schedule itself must not run concurrently with its retry.
+      if (!(await this.claimSchedule(execution.scheduleId, now, false))) {
+        await this.releaseRetry(execution.id);
+        skippedClaims += 1;
+        continue;
+      }
       retryResults.push(
         await this.executeSchedule(execution.scheduleId, false, execution.id),
       );
@@ -55,13 +97,75 @@ export class ExecutorService {
     return {
       processedSchedules: scheduleResults.length,
       retriedExecutions: retryResults.length,
+      skippedClaims,
       scheduleResults,
       retryResults,
     };
   }
 
   async executeNow(scheduleId: string) {
+    const now = new Date();
+    if (!(await this.claimSchedule(scheduleId, now, false))) {
+      return {
+        scheduleId,
+        status: 'failed',
+        isManual: true,
+        error: 'Schedule is already being executed by another runner',
+      };
+    }
     return this.executeSchedule(scheduleId, true);
+  }
+
+  /**
+   * Atomically take the execution lease on a schedule. With `requireDue`, the
+   * claim also re-checks that the schedule is still active and due, so a run
+   * that another instance already completed (advancing `nextRunDate`) is
+   * never repeated.
+   */
+  private async claimSchedule(
+    scheduleId: string,
+    now: Date,
+    requireDue: boolean,
+  ): Promise<boolean> {
+    const prisma = this.prisma as any;
+    const { count } = await prisma.retirementSchedule.updateMany({
+      where: {
+        id: scheduleId,
+        ...(requireDue ? { isActive: true, nextRunDate: { lte: now } } : {}),
+        ...unlocked(now),
+      },
+      data: {
+        lockedUntil: new Date(now.getTime() + this.leaseMs),
+        lockedBy: this.instanceId,
+      },
+    });
+    return count === 1;
+  }
+
+  /** Atomically take the lease on a failed execution that is due a retry. */
+  private async claimRetry(executionId: string, now: Date): Promise<boolean> {
+    const prisma = this.prisma as any;
+    const { count } = await prisma.scheduleExecution.updateMany({
+      where: {
+        id: executionId,
+        status: 'failed',
+        retryCount: { lt: 3 },
+        nextRetryDate: { lte: now },
+        ...unlocked(now),
+      },
+      data: {
+        lockedUntil: new Date(now.getTime() + this.leaseMs),
+        lockedBy: this.instanceId,
+      },
+    });
+    return count === 1;
+  }
+
+  private async releaseRetry(executionId: string): Promise<void> {
+    await (this.prisma as any).scheduleExecution.updateMany({
+      where: { id: executionId, lockedBy: this.instanceId },
+      data: { lockedUntil: null, lockedBy: null },
+    });
   }
 
   private async executeSchedule(
@@ -117,7 +221,8 @@ export class ExecutorService {
           ? 'completed'
           : 'failed';
 
-      await prisma.scheduleExecution.update({
+      const now = new Date();
+      const executionUpdate = prisma.scheduleExecution.update({
         where: { id: execution.id },
         data: {
           status: executionStatus,

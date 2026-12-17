@@ -3,17 +3,40 @@
 import React, { useEffect, useRef, useState, useCallback } from "react";
 import mapboxgl from "mapbox-gl";
 import "mapbox-gl/dist/mapbox-gl.css";
+import MapboxDraw from "@mapbox/mapbox-gl-draw";
+import "@mapbox/mapbox-gl-draw/dist/mapbox-gl-draw.css";
 import { geospatialApi } from "@/lib/geospatial/api";
 import { getCarbonScribeSource } from "@/lib/geospatial/mapbox";
 import { useStore } from "@/lib/store/store";
 import type { ProjectGeometry, SatelliteImage } from "@/lib/store/geospatial/geospatial.types";
-import { showErrorToast } from "@/lib/utils/toast";
+import { showErrorToast, showSuccessToast, showWarningToast, showInfoToast } from "@/lib/utils/toast";
+import {
+  calculateGeoJSONAreaHectares,
+  validateProjectAreaDivergence,
+  validatePolygon,
+  extractPolygonFromGeoJSON,
+  DEFAULT_AREA_TOLERANCE,
+  type AreaDivergenceResult,
+} from "@/lib/geospatial/areaValidation";
+import { AlertTriangle, Upload } from "lucide-react";
+
+export { validatePolygon } from "@/lib/geospatial/areaValidation";
 
 // ============================================================================
 // Types
 // ============================================================================
 
-interface CarbonMapProps {
+export interface BoundarySaveMeta {
+  calculatedArea: number;
+  expectedArea?: number;
+  diffHectares: number;
+  divergencePercent: number;
+  isDivergent: boolean;
+  tolerance: number;
+  warning?: string;
+}
+
+export interface CarbonMapProps {
   /** Project ID to display on the map */
   projectId: string;
   /** Whether the map is editable (allows boundary updates) */
@@ -30,29 +53,18 @@ interface CarbonMapProps {
   initialZoom?: number;
   /** Initial center coordinates [lng, lat] */
   initialCenter?: [number, number];
+  /** Expected project area in hectares to validate against (defaults to store value) */
+  expectedArea?: number;
+  /** Area divergence tolerance threshold (e.g. 0.10 for 10%) */
+  areaTolerance?: number;
   /** Callback when map is ready */
   onMapReady?: (map: mapboxgl.Map) => void;
   /** Callback when a project is clicked */
   onProjectClick?: (projectId: string, coordinates: [number, number]) => void;
-}
-
-/** Extended ProjectGeometry with optional properties */
-interface ExtendedProjectGeometry extends ProjectGeometry {
-  center?: {
-    lng: number;
-    lat: number;
-  };
-  areaHectares?: number;
-  carbonData?: {
-    density: number;
-    total: number;
-    unit: string;
-  };
-}
-
-/** Extended SatelliteImage with optional url */
-interface ExtendedSatelliteImage extends SatelliteImage {
-  url?: string;
+  /** Callback when a boundary is saved */
+  onBoundarySaved?: (geometry: GeoJSON.GeoJSON, meta?: BoundarySaveMeta) => void;
+  /** Callback when project area is updated/reconciled */
+  onAreaReconciled?: (newArea: number) => void;
 }
 
 // ============================================================================
@@ -88,8 +100,12 @@ export const CarbonMap: React.FC<CarbonMapProps> = ({
   showCarbonOverlay = true,
   initialZoom = DEFAULT_ZOOM,
   initialCenter = DEFAULT_CENTER,
+  expectedArea,
+  areaTolerance,
   onMapReady,
   onProjectClick,
+  onBoundarySaved,
+  onAreaReconciled,
 }) => {
   // Refs
   const mapContainer = useRef<HTMLDivElement>(null);
@@ -97,6 +113,8 @@ export const CarbonMap: React.FC<CarbonMapProps> = ({
   const markers = useRef<mapboxgl.Marker[]>([]);
   const popups = useRef<mapboxgl.Popup[]>([]);
   const layers = useRef<string[]>([]);
+  const drawControl = useRef<MapboxDraw | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   // State
   const [loading, setLoading] = useState(true);
@@ -104,10 +122,19 @@ export const CarbonMap: React.FC<CarbonMapProps> = ({
   const [mapStyle, setMapStyle] = useState<MapStyle>("light");
   const [showSatellite, setShowSatellite] = useState(false);
   const [showCarbon, setShowCarbon] = useState(true);
-  const [geometry, setGeometry] = useState<ExtendedProjectGeometry | null>(null);
+  const [geometry, setGeometry] = useState<ProjectGeometry | null>(null);
   const [geometryLoading, setGeometryLoading] = useState(true);
   const [geometryError, setGeometryError] = useState<string | null>(null);
   const [mapLoaded, setMapLoaded] = useState(false);
+  const [draftGeometry, setDraftGeometry] = useState<GeoJSON.GeoJSON | null>(null);
+  const [isDrawing, setIsDrawing] = useState(false);
+  const [validationError, setValidationError] = useState<string | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
+  const [areaDivergenceWarning, setAreaDivergenceWarning] = useState<AreaDivergenceResult | null>(null);
+  const [liveAreaInfo, setLiveAreaInfo] = useState<{
+    calculatedArea: number;
+    divergence: AreaDivergenceResult;
+  } | null>(null);
 
   // Store - using the main store with selector
   const {
@@ -116,13 +143,27 @@ export const CarbonMap: React.FC<CarbonMapProps> = ({
     satelliteImages,
     ndviData,
     fetchSatelliteTimeSeries,
+    selectedProject,
+    projects,
+    updateProject,
   } = useStore((state) => ({
     projectGeometries: state.projectGeometries || [],
     geofences: state.geofences || [],
     satelliteImages: state.satelliteImages || [],
     ndviData: state.ndviData || [],
     fetchSatelliteTimeSeries: state.fetchSatelliteTimeSeries,
+    selectedProject: state.selectedProject,
+    projects: state.projects || [],
+    updateProject: state.updateProject,
   }));
+
+  const currentProject = selectedProject?.id === projectId
+    ? selectedProject
+    : (Array.isArray(projects) ? projects.find((p) => p.id === projectId) : undefined);
+
+  const effectiveExpectedArea = expectedArea !== undefined
+    ? expectedArea
+    : currentProject?.area;
 
   // ============================================================================
   // Mapbox Access Token
@@ -159,7 +200,7 @@ export const CarbonMap: React.FC<CarbonMapProps> = ({
           geo = await geospatialApi.getProjectGeometry(projectId);
         }
 
-        setGeometry(geo as ExtendedProjectGeometry);
+        setGeometry(geo as ProjectGeometry);
       } catch (err: any) {
         setGeometryError(err.message || "Failed to load project geometry");
         showErrorToast("Failed to load project geometry");
@@ -185,6 +226,255 @@ export const CarbonMap: React.FC<CarbonMapProps> = ({
       fetchSatelliteTimeSeries(projectId, start, endDate);
     }
   }, [projectId, showSatellite, fetchSatelliteTimeSeries]);
+
+  // ============================================================================
+  // Draw Event Handlers
+  // ============================================================================
+
+  // Reconcile project area to match computed boundary area
+  const handleReconcileArea = useCallback(async (newArea: number) => {
+    if (!updateProject || !projectId) return;
+    try {
+      await updateProject(projectId, { area: newArea });
+      setAreaDivergenceWarning(null);
+      if (onAreaReconciled) {
+        onAreaReconciled(newArea);
+      }
+      showSuccessToast("Project area updated", {
+        description: `Project area successfully reconciled to ${newArea.toLocaleString()} ha.`,
+      });
+    } catch (err: any) {
+      showErrorToast(err.message || "Failed to update project area");
+    }
+  }, [projectId, updateProject, onAreaReconciled]);
+
+  // Update draft geometry and compute live area and divergence
+  const updateDraftGeometry = useCallback((geom: GeoJSON.GeoJSON) => {
+    setDraftGeometry(geom);
+    setIsDrawing(true);
+    setValidationError(null);
+
+    const calcArea = calculateGeoJSONAreaHectares(geom);
+    const divResult = validateProjectAreaDivergence(
+      geom,
+      effectiveExpectedArea,
+      areaTolerance ?? DEFAULT_AREA_TOLERANCE
+    );
+    setLiveAreaInfo({
+      calculatedArea: calcArea,
+      divergence: divResult,
+    });
+  }, [effectiveExpectedArea, areaTolerance]);
+
+  const handleDrawCreate = useCallback((e: any) => {
+    if (!e.features || e.features.length === 0) return;
+    
+    const feature = e.features[0];
+    if (feature.geometry.type !== "Polygon") {
+      setValidationError("Only polygon shapes are allowed");
+      if (drawControl.current) {
+        drawControl.current.delete(feature.id);
+      }
+      return;
+    }
+
+    // Validate the polygon
+    const validation = validatePolygon(feature.geometry);
+    if (!validation.valid) {
+      setValidationError(validation.error || "Invalid polygon");
+      if (drawControl.current) {
+        drawControl.current.delete(feature.id);
+      }
+      return;
+    }
+
+    updateDraftGeometry(feature.geometry);
+  }, [updateDraftGeometry]);
+
+  const handleDrawUpdate = useCallback((e: any) => {
+    if (!e.features || e.features.length === 0) return;
+    
+    const feature = e.features[0];
+    
+    // Validate the updated polygon
+    const validation = validatePolygon(feature.geometry);
+    if (!validation.valid) {
+      setValidationError(validation.error || "Invalid polygon");
+    } else {
+      updateDraftGeometry(feature.geometry);
+    }
+  }, [updateDraftGeometry]);
+
+  const handleDrawDelete = useCallback(() => {
+    setDraftGeometry(null);
+    setIsDrawing(false);
+    setValidationError(null);
+    setLiveAreaInfo(null);
+  }, []);
+
+  // Handle uploaded GeoJSON boundary file
+  const handleFileUpload = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      try {
+        const text = event.target?.result as string;
+        const parsed = JSON.parse(text);
+        const polygon = extractPolygonFromGeoJSON(parsed);
+
+        if (!polygon) {
+          setValidationError("File does not contain a valid GeoJSON polygon geometry");
+          return;
+        }
+
+        const validation = validatePolygon(polygon);
+        if (!validation.valid) {
+          setValidationError(validation.error || "Invalid polygon");
+          return;
+        }
+
+        if (drawControl.current) {
+          drawControl.current.deleteAll();
+          drawControl.current.add(polygon);
+        }
+
+        updateDraftGeometry(polygon);
+
+        if (map.current && polygon.coordinates[0]?.length > 0) {
+          const bounds = new mapboxgl.LngLatBounds();
+          polygon.coordinates[0].forEach((coord: number[]) => {
+            bounds.extend(coord as [number, number]);
+          });
+          map.current.fitBounds(bounds, { padding: 40, maxZoom: 15 });
+        }
+      } catch (err: any) {
+        setValidationError("Failed to parse GeoJSON file: " + (err.message || "Invalid JSON"));
+      } finally {
+        if (fileInputRef.current) {
+          fileInputRef.current.value = "";
+        }
+      }
+    };
+    reader.readAsText(file);
+  }, [updateDraftGeometry]);
+
+  const handleSaveBoundary = useCallback(async () => {
+    if (!draftGeometry || !projectId) return;
+
+    setIsSaving(true);
+    setValidationError(null);
+
+    try {
+      // Validate structural bounds before saving
+      const validation = validatePolygon(draftGeometry);
+      if (!validation.valid) {
+        setValidationError(validation.error || "Invalid polygon");
+        setIsSaving(false);
+        return;
+      }
+
+      // Compute real-world area via @turf/area and check divergence against stored area
+      const divergence = validateProjectAreaDivergence(
+        draftGeometry,
+        effectiveExpectedArea,
+        areaTolerance ?? DEFAULT_AREA_TOLERANCE
+      );
+
+      // Upload geometry to API
+      await geospatialApi.uploadGeometry(projectId, draftGeometry);
+      
+      // Update local state
+      setGeometry({
+        projectId,
+        geometry: draftGeometry,
+        areaHectares: divergence.calculatedArea,
+      } as ProjectGeometry);
+
+      // Clear draft
+      if (drawControl.current) {
+        drawControl.current.deleteAll();
+      }
+      setDraftGeometry(null);
+      setIsDrawing(false);
+      setLiveAreaInfo(null);
+
+      // Surface warning or confirmation based on divergence
+      if (divergence.isDivergent) {
+        setAreaDivergenceWarning(divergence);
+        showWarningToast("Area mismatch warning", {
+          description: divergence.warning,
+          duration: "long",
+          action: {
+            label: `Update area to ${divergence.calculatedArea} ha`,
+            onClick: () => handleReconcileArea(divergence.calculatedArea),
+          },
+        });
+      } else {
+        setAreaDivergenceWarning(null);
+        showSuccessToast("Boundary saved successfully", {
+          description: `Boundary area: ${divergence.calculatedArea.toLocaleString()} ha`,
+        });
+
+        if (effectiveExpectedArea == null || effectiveExpectedArea <= 0) {
+          showInfoToast(`Project area not set. Save as ${divergence.calculatedArea} ha?`, {
+            action: {
+              label: "Set Project Area",
+              onClick: () => handleReconcileArea(divergence.calculatedArea),
+            },
+          });
+        }
+      }
+
+      // Call callback with geometry and computed divergence metadata
+      if (onBoundarySaved) {
+        onBoundarySaved(draftGeometry, divergence);
+      }
+
+      // Refresh geometry from API
+      try {
+        const updatedGeometry = await geospatialApi.getProjectGeometry(projectId);
+        if (updatedGeometry) {
+          setGeometry(updatedGeometry as ProjectGeometry);
+        }
+      } catch {
+        // Local state already updated
+      }
+    } catch (err: any) {
+      setValidationError(err.message || "Failed to save boundary");
+      showErrorToast("Failed to save boundary");
+    } finally {
+      setIsSaving(false);
+    }
+  }, [
+    draftGeometry,
+    projectId,
+    effectiveExpectedArea,
+    areaTolerance,
+    onBoundarySaved,
+    handleReconcileArea,
+  ]);
+
+  const handleCancelDrawing = useCallback(() => {
+    if (drawControl.current) {
+      drawControl.current.deleteAll();
+    }
+    setDraftGeometry(null);
+    setIsDrawing(false);
+    setValidationError(null);
+    setLiveAreaInfo(null);
+  }, []);
+
+  const handleClearDrawing = useCallback(() => {
+    if (drawControl.current) {
+      drawControl.current.deleteAll();
+    }
+    setDraftGeometry(null);
+    setIsDrawing(false);
+    setValidationError(null);
+    setLiveAreaInfo(null);
+  }, []);
 
   // ============================================================================
   // Initialize Map
@@ -243,6 +533,99 @@ export const CarbonMap: React.FC<CarbonMapProps> = ({
               "raster-contrast": 0.1,
             },
           });
+
+          // Add MapboxDraw control if editable
+          if (editable) {
+            const draw = new MapboxDraw({
+              displayControlsDefault: false,
+              controls: {
+                polygon: true,
+                trash: true,
+              },
+              defaultMode: "simple_select",
+              styles: [
+                {
+                  id: "gl-draw-polygon-fill-inactive",
+                  type: "fill",
+                  filter: ["all", ["==", "active", "false"], ["==", "$type", "Polygon"]],
+                  paint: {
+                    "fill-color": "#3B82F6",
+                    "fill-opacity": 0.3,
+                  },
+                },
+                {
+                  id: "gl-draw-polygon-fill-active",
+                  type: "fill",
+                  filter: ["all", ["==", "active", "true"], ["==", "$type", "Polygon"]],
+                  paint: {
+                    "fill-color": "#3B82F6",
+                    "fill-opacity": 0.5,
+                  },
+                },
+                {
+                  id: "gl-draw-polygon-stroke-inactive",
+                  type: "line",
+                  filter: ["all", ["==", "active", "false"], ["==", "$type", "Polygon"]],
+                  layout: {
+                    "line-cap": "round",
+                    "line-join": "round",
+                  },
+                  paint: {
+                    "line-color": "#2563EB",
+                    "line-width": 3,
+                  },
+                },
+                {
+                  id: "gl-draw-polygon-stroke-active",
+                  type: "line",
+                  filter: ["all", ["==", "active", "true"], ["==", "$type", "Polygon"]],
+                  layout: {
+                    "line-cap": "round",
+                    "line-join": "round",
+                  },
+                  paint: {
+                    "line-color": "#2563EB",
+                    "line-width": 3,
+                  },
+                },
+                {
+                  id: "gl-draw-polygon-midpoint",
+                  type: "circle",
+                  filter: ["all", ["==", "$type", "Point"], ["==", "meta", "vertex"], ["==", "meta", "midpoint"]],
+                  paint: {
+                    "circle-radius": 5,
+                    "circle-color": "#3B82F6",
+                  },
+                },
+                {
+                  id: "gl-draw-polygon-vertex-active",
+                  type: "circle",
+                  filter: ["all", ["==", "$type", "Point"], ["==", "meta", "vertex"], ["==", "active", "true"]],
+                  paint: {
+                    "circle-radius": 5,
+                    "circle-color": "#3B82F6",
+                  },
+                },
+                {
+                  id: "gl-draw-polygon-vertex-inactive",
+                  type: "circle",
+                  filter: ["all", ["==", "$type", "Point"], ["==", "meta", "vertex"], ["==", "active", "false"]],
+                  paint: {
+                    "circle-radius": 5,
+                    "circle-color": "#3B82F6",
+                  },
+                },
+              ],
+            });
+
+            mapInstance.addControl(draw, "top-left");
+            drawControl.current = draw;
+
+            // Handle draw events
+            mapInstance.on("draw.create", handleDrawCreate);
+            mapInstance.on("draw.update", handleDrawUpdate);
+            mapInstance.on("draw.delete", handleDrawDelete);
+          }
 
           // Call onMapReady callback
           if (onMapReady) {
@@ -331,7 +714,7 @@ export const CarbonMap: React.FC<CarbonMapProps> = ({
 
     // Add satellite overlay if enabled
     if (showSatellite && satelliteImages.length > 0) {
-      addSatelliteOverlay(mapInstance, satelliteImages as ExtendedSatelliteImage[]);
+      addSatelliteOverlay(mapInstance, satelliteImages as SatelliteImage[]);
     }
 
     // Add geofences
@@ -350,7 +733,7 @@ export const CarbonMap: React.FC<CarbonMapProps> = ({
   // Layer Builders
   // ============================================================================
 
-  const addGeometryLayer = (mapInstance: mapboxgl.Map, geo: ExtendedProjectGeometry) => {
+  const addGeometryLayer = (mapInstance: mapboxgl.Map, geo: ProjectGeometry) => {
     const sourceId = `geometry-${geo.projectId}`;
 
     // Remove existing source if present
@@ -393,19 +776,20 @@ export const CarbonMap: React.FC<CarbonMapProps> = ({
     layers.current.push(outlineLayerId);
 
     // Add center marker if center coordinates exist
-    if (geo.center && geo.center.lng && geo.center.lat) {
+    const center = (geo as ProjectGeometry & { center?: { lng: number; lat: number } }).center;
+    if (center && center.lng && center.lat) {
       const marker = new mapboxgl.Marker({
         color: "#10B981",
         scale: 1.2,
         draggable: editable,
       })
-        .setLngLat([geo.center.lng, geo.center.lat])
+        .setLngLat([center.lng, center.lat])
         .addTo(mapInstance);
 
       markers.current.push(marker);
 
       // Add popup
-      const areaText = geo.areaHectares ? `${geo.areaHectares.toFixed(2)} ha` : "N/A";
+      const areaText = (geo as ProjectGeometry & { areaHectares?: number }).areaHectares ? `${(geo as ProjectGeometry & { areaHectares?: number }).areaHectares?.toFixed(2)} ha` : "N/A";
       const popup = new mapboxgl.Popup({ offset: 25 })
         .setHTML(`
           <div class="p-2">
@@ -420,11 +804,12 @@ export const CarbonMap: React.FC<CarbonMapProps> = ({
     }
   };
 
-  const addCarbonOverlay = (mapInstance: mapboxgl.Map, geo: ExtendedProjectGeometry) => {
+  const addCarbonOverlay = (mapInstance: mapboxgl.Map, geo: ProjectGeometry) => {
     // This would be a heatmap or choropleth based on carbon data
     // For now, we'll add a simple heatmap layer
     
-    if (!geo.carbonData || !mapInstance.getSource("carbon-scribe")) return;
+    const carbonData = (geo as ProjectGeometry & { carbonData?: { density: number; total: number; unit: string } }).carbonData;
+    if (!carbonData || !mapInstance.getSource("carbon-scribe")) return;
 
     const heatmapLayerId = `carbon-heatmap-${geo.projectId}`;
     
@@ -453,7 +838,7 @@ export const CarbonMap: React.FC<CarbonMapProps> = ({
     layers.current.push(heatmapLayerId);
   };
 
-  const addSatelliteOverlay = (mapInstance: mapboxgl.Map, images: ExtendedSatelliteImage[]) => {
+  const addSatelliteOverlay = (mapInstance: mapboxgl.Map, images: SatelliteImage[]) => {
     if (images.length === 0) return;
 
     const sourceId = "satellite-overlay";
@@ -464,7 +849,7 @@ export const CarbonMap: React.FC<CarbonMapProps> = ({
 
     // Use the most recent image or fallback to tile URL
     const latestImage = images[images.length - 1];
-    const tileUrl = latestImage?.url || geospatialApi.getTileUrl("{z}", "{x}", "{y}");
+    const tileUrl = (latestImage as SatelliteImage & { url?: string }).url || latestImage?.tileUrl || geospatialApi.getTileUrl("{z}", "{x}", "{y}");
 
     mapInstance.addSource(sourceId, {
       type: "raster",
@@ -728,6 +1113,48 @@ export const CarbonMap: React.FC<CarbonMapProps> = ({
         style={{ position: "relative" }}
       />
 
+      {/* Area Mismatch Warning Alert Banner */}
+      {areaDivergenceWarning && (
+        <div
+          data-testid="area-mismatch-warning"
+          role="alert"
+          className="absolute top-4 left-4 right-4 z-30 bg-amber-50 border-2 border-amber-400 rounded-xl p-3 sm:p-4 shadow-lg flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-amber-950 animate-fadeIn"
+        >
+          <div className="flex items-start gap-3">
+            <div className="p-2 bg-amber-100 rounded-lg text-amber-700 flex-shrink-0 mt-0.5">
+              <AlertTriangle className="w-5 h-5" />
+            </div>
+            <div>
+              <h4 className="text-sm font-bold text-amber-900">
+                Project Area Mismatch Detected
+              </h4>
+              <p className="text-xs text-amber-800 mt-0.5">
+                Saved boundary area is <strong>{areaDivergenceWarning.calculatedArea.toLocaleString()} ha</strong>, 
+                which diverges by <strong>{areaDivergenceWarning.divergencePercent}%</strong> from declared project area of <strong>{areaDivergenceWarning.expectedArea?.toLocaleString()} ha</strong> (tolerance ±{Math.round(areaDivergenceWarning.tolerance * 100)}%).
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 self-end sm:self-center flex-shrink-0">
+            <button
+              type="button"
+              data-testid="reconcile-area-button"
+              onClick={() => handleReconcileArea(areaDivergenceWarning.calculatedArea)}
+              className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold rounded-lg shadow-sm transition-colors flex items-center gap-1.5 cursor-pointer"
+            >
+              Update Project Area to {areaDivergenceWarning.calculatedArea.toLocaleString()} ha
+            </button>
+            <button
+              type="button"
+              data-testid="dismiss-warning-button"
+              onClick={() => setAreaDivergenceWarning(null)}
+              className="px-2.5 py-1.5 bg-amber-100 hover:bg-amber-200 text-amber-800 text-xs font-medium rounded-lg transition-colors cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Map Controls - Top Left */}
       <div className="absolute top-4 left-4 z-10 flex flex-col space-y-2">
         {/* Project Info */}
@@ -735,8 +1162,19 @@ export const CarbonMap: React.FC<CarbonMapProps> = ({
           <div className="bg-white/90 backdrop-blur-sm p-3 rounded-lg shadow-md text-sm">
             <p className="font-semibold text-gray-800">Project Area</p>
             <p className="text-xs text-gray-500">ID: {projectId}</p>
-            {geometry.areaHectares && (
-              <p className="text-xs text-gray-500">Area: {geometry.areaHectares.toFixed(2)} ha</p>
+            {geometry.areaHectares ? (
+              <p className="text-xs text-gray-700 font-medium">
+                Boundary: {geometry.areaHectares.toFixed(2)} ha
+              </p>
+            ) : geometry.geometry ? (
+              <p className="text-xs text-gray-700 font-medium">
+                Boundary: {calculateGeoJSONAreaHectares(geometry.geometry).toFixed(2)} ha
+              </p>
+            ) : null}
+            {effectiveExpectedArea !== undefined && effectiveExpectedArea > 0 && (
+              <p className="text-xs text-gray-500">
+                Declared: {effectiveExpectedArea.toLocaleString()} ha
+              </p>
             )}
             <button
               onClick={fitToProject}
@@ -825,18 +1263,95 @@ export const CarbonMap: React.FC<CarbonMapProps> = ({
         </div>
       )}
 
-      {/* Edit Mode */}
+      {/* Drawing Controls */}
       {editable && mapLoaded && (
-        <div className="absolute bottom-4 right-4 z-10">
-          <button
-            onClick={() => {
-              // Trigger geometry upload/update
-              console.log("Edit mode triggered for project:", projectId);
-            }}
-            className="px-4 py-2 bg-green-600 text-white rounded-lg shadow-md hover:bg-green-700 transition text-sm"
-          >
-            ✏️ Edit Boundary
-          </button>
+        <div className="absolute bottom-4 right-4 z-10 flex flex-col space-y-2">
+          {/* Validation Error */}
+          {validationError && (
+            <div className="bg-red-50 border border-red-200 rounded-lg p-2 text-xs text-red-600 max-w-xs">
+              ⚠️ {validationError}
+            </div>
+          )}
+
+          {/* Drawing Action Buttons */}
+          {isDrawing && (
+            <div className="bg-white/95 backdrop-blur-sm rounded-lg shadow-md p-3 flex flex-col space-y-2 border border-gray-200 min-w-[220px]">
+              {liveAreaInfo && (
+                <div className="text-xs pb-1 border-b border-gray-100">
+                  <div className="flex justify-between items-center font-medium text-gray-700">
+                    <span>Boundary Area:</span>
+                    <span className="font-bold text-emerald-700">{liveAreaInfo.calculatedArea.toLocaleString()} ha</span>
+                  </div>
+                  {effectiveExpectedArea !== undefined && effectiveExpectedArea > 0 && (
+                    <div className="flex justify-between items-center text-[11px] text-gray-500 mt-0.5">
+                      <span>Project Area:</span>
+                      <span>{effectiveExpectedArea.toLocaleString()} ha</span>
+                    </div>
+                  )}
+                  {liveAreaInfo.divergence.isDivergent && (
+                    <div className="mt-1.5 bg-amber-50 border border-amber-300 text-amber-800 text-[11px] p-1.5 rounded flex items-center gap-1">
+                      <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0 text-amber-600" />
+                      <span>Differs by {liveAreaInfo.divergence.divergencePercent}% (tolerance: 10%)</span>
+                    </div>
+                  )}
+                </div>
+              )}
+              <button
+                onClick={handleSaveBoundary}
+                disabled={isSaving || !!validationError}
+                className={`px-3 py-2 text-xs rounded transition text-white font-medium ${
+                  isSaving || validationError
+                    ? "bg-gray-400 cursor-not-allowed"
+                    : "bg-green-600 hover:bg-green-700"
+                }`}
+              >
+                {isSaving ? "Saving..." : "💾 Save Boundary"}
+              </button>
+              <div className="flex gap-1.5">
+                <button
+                  onClick={handleCancelDrawing}
+                  className="flex-1 px-2.5 py-1.5 text-xs rounded bg-gray-200 text-gray-600 hover:bg-gray-300 transition text-center"
+                >
+                  Cancel
+                </button>
+                <button
+                  onClick={handleClearDrawing}
+                  className="flex-1 px-2.5 py-1.5 text-xs rounded bg-red-100 text-red-600 hover:bg-red-200 transition text-center"
+                >
+                  Clear
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Drawing Instructions & Upload Option */}
+          {!isDrawing && (
+            <div className="bg-white/95 backdrop-blur-sm border border-gray-200 rounded-lg shadow-md p-3 text-xs max-w-xs space-y-2">
+              <div className="text-gray-700">
+                <p className="font-semibold text-emerald-800 flex items-center gap-1">
+                  <span>📐</span> Draw Boundary Mode
+                </p>
+                <p className="mt-1 text-gray-600">
+                  Use the polygon tool in the top-left to draw your boundary, or upload a GeoJSON file.
+                </p>
+              </div>
+              <label 
+                data-testid="upload-geojson-btn"
+                className="w-full px-3 py-2 text-xs rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 shadow-sm cursor-pointer flex items-center justify-center gap-1.5 font-medium transition"
+              >
+                <Upload className="w-3.5 h-3.5 text-emerald-600" />
+                <span>Upload GeoJSON File</span>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".geojson,.json,application/geo+json,application/json"
+                  className="hidden"
+                  data-testid="upload-geojson-input"
+                  onChange={handleFileUpload}
+                />
+              </label>
+            </div>
+          )}
         </div>
       )}
     </div>

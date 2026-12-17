@@ -3,6 +3,8 @@ package auth
 import (
 	"errors"
 	"net/http"
+	"strconv"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -25,7 +27,7 @@ func (h *Handler) Register(c *gin.Context) {
 		return
 	}
 
-	userResp, verificationToken, err := h.service.Register(req.Email, req.Password, req.FullName, req.Organization)
+	userResp, _, err := h.service.Register(req.Email, req.Password, req.FullName, req.Organization)
 	if err != nil {
 		if errors.Is(err, errors.New("user with this email already exists")) {
 			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
@@ -35,10 +37,11 @@ func (h *Handler) Register(c *gin.Context) {
 		return
 	}
 
+	// The verification token is emailed by the service layer, never
+	// returned here.
 	c.JSON(http.StatusCreated, gin.H{
-		"user":               userResp,
-		"verification_token": verificationToken,
-		"message":            "User registered successfully. Please verify your email.",
+		"user":    userResp,
+		"message": "User registered successfully. Please verify your email.",
 	})
 }
 
@@ -55,7 +58,32 @@ func (h *Handler) Login(c *gin.Context) {
 
 	authResp, err := h.service.Login(req.Email, req.Password, ipAddress, userAgent)
 	if err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
+		if errors.Is(err, ErrAccountLocked) {
+			var lockedErr *AccountLockedError
+			if errors.As(err, &lockedErr) {
+				retryAfter := 900
+				if lockedErr.LockedUntil != nil {
+					retryAfter = int(time.Until(*lockedErr.LockedUntil).Seconds())
+				}
+				if retryAfter < 0 {
+					retryAfter = 0
+				}
+				c.Header("Retry-After", strconv.Itoa(retryAfter))
+				c.JSON(http.StatusLocked, gin.H{
+					"error":               err.Error(),
+					"locked":              true,
+					"locked_until":        lockedErr.LockedUntil,
+					"retry_after_seconds": retryAfter,
+				})
+			} else {
+				c.Header("Retry-After", "900")
+				c.JSON(http.StatusLocked, gin.H{"error": err.Error(), "locked": true, "retry_after_seconds": 900})
+			}
+		} else if errors.Is(err, ErrEmailNotVerified) {
+			c.JSON(http.StatusForbidden, gin.H{"error": err.Error(), "verification_required": true})
+		} else {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
+		}
 		return
 	}
 
@@ -75,7 +103,31 @@ func (h *Handler) WalletLogin(c *gin.Context) {
 
 	authResp, err := h.service.WalletLogin(req.PublicKey, req.SignedChallenge, ipAddress, userAgent)
 	if err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
+		if errors.Is(err, ErrAccountLocked) {
+			var lockedErr *AccountLockedError
+			if errors.As(err, &lockedErr) {
+				retryAfter := 900
+				if lockedErr.LockedUntil != nil {
+					retryAfter = int(time.Until(*lockedErr.LockedUntil).Seconds())
+				}
+				if retryAfter < 0 {
+					retryAfter = 0
+				}
+				c.Header("Retry-After", strconv.Itoa(retryAfter))
+				c.JSON(http.StatusLocked, gin.H{
+					"error":               err.Error(),
+					"locked":              true,
+					"locked_until":        lockedErr.LockedUntil,
+					"retry_after_seconds": retryAfter,
+				})
+			} else {
+				c.JSON(http.StatusLocked, gin.H{"error": err.Error(), "locked": true})
+			}
+		} else if errors.Is(err, ErrEmailNotVerified) {
+			c.JSON(http.StatusForbidden, gin.H{"error": err.Error(), "verification_required": true})
+		} else {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
+		}
 		return
 	}
 
@@ -92,7 +144,11 @@ func (h *Handler) RefreshToken(c *gin.Context) {
 
 	tokenResp, err := h.service.RefreshToken(req.RefreshToken)
 	if err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
+		if errors.Is(err, ErrEmailNotVerified) {
+			c.JSON(http.StatusForbidden, gin.H{"error": err.Error(), "verification_required": true})
+		} else {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
+		}
 		return
 	}
 
@@ -114,6 +170,22 @@ func (h *Handler) VerifyEmail(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"message": "Email verified successfully"})
+}
+
+// ResendVerification handles requests for a new email verification token.
+func (h *Handler) ResendVerification(c *gin.Context) {
+	var req ResendVerificationRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	if _, err := h.service.ResendVerification(req.Email); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{"message": "If the email requires verification, a verification link has been sent"})
 }
 
 // Logout handles user logout
@@ -232,16 +304,15 @@ func (h *Handler) RequestPasswordReset(c *gin.Context) {
 		return
 	}
 
-	resetToken, err := h.service.RequestPasswordReset(req.Email)
-	if err != nil {
+	if _, err := h.service.RequestPasswordReset(req.Email); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 
-	// For security, always return success even if email doesn't exist
+	// For security, always return success even if the email doesn't exist.
+	// The reset token is emailed by the service layer, never returned here.
 	c.JSON(http.StatusOK, gin.H{
 		"message": "If the email exists, a password reset link has been sent",
-		"token":   resetToken, // In production, send this via email, not in response
 	})
 }
 
@@ -288,5 +359,37 @@ func (h *Handler) GenerateWalletChallenge(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"challenge":  challenge,
 		"expires_in": 900, // 15 minutes
+	})
+}
+
+// UnlockUser handles admin request to manually clear a user's lockout state
+func (h *Handler) UnlockUser(c *gin.Context) {
+	targetUserID := c.Param("id")
+	if targetUserID == "" {
+		var req struct {
+			UserID string `json:"user_id" binding:"required"`
+		}
+		if err := c.ShouldBindJSON(&req); err == nil {
+			targetUserID = req.UserID
+		}
+	}
+
+	if targetUserID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "user_id is required"})
+		return
+	}
+
+	if err := h.service.ClearLockout(targetUserID); err != nil {
+		if errors.Is(err, ErrUserNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+		} else {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		}
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message": "User account successfully unlocked",
+		"user_id": targetUserID,
 	})
 }

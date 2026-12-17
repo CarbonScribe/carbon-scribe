@@ -1,20 +1,32 @@
 import { parseApiError, ParsedError } from '@/lib/utils/errorParser'
 import { withRetry, isRetryableError, RetryOptions } from '@/lib/utils/retry'
+import {
+  buildRateLimitRetryOptions,
+  getRetryAfterMs,
+  isRateLimitError,
+} from '@/lib/utils/rateLimit'
 import { reportError } from '@/lib/telemetry/errorReporter'
 import { requestManager } from './requestManager'
 import { parseResponseBody } from './responseParser'
+import { apiUrl } from './api-url'
 
 export class ApiError extends Error {
   readonly status: number
   readonly body: unknown
   readonly parsed: ParsedError
+  /** Milliseconds until a 429'd client may try again (from Retry-After). */
+  readonly retryAfterMs?: number
 
-  constructor(status: number, message: string, body: unknown) {
+  constructor(status: number, message: string, body: unknown, retryAfterMs?: number) {
     super(message)
     this.name = 'ApiError'
     this.status = status
     this.body = body
+    this.retryAfterMs = retryAfterMs
     this.parsed = parseApiError(body, status)
+    if (retryAfterMs !== undefined) {
+      this.parsed.retryAfterMs = retryAfterMs
+    }
   }
 }
 
@@ -30,24 +42,13 @@ interface RequestOptions {
   timeout?: number
 }
 
-const DEFAULT_API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? 'http://localhost:4000'
-
-function normalizeBaseUrl(baseUrl: string): string {
-  return baseUrl.endsWith('/') ? baseUrl.slice(0, -1) : baseUrl
-}
-
-function buildUrl(baseUrl: string, path: string): string {
-  const sanitizedPath = path.startsWith('/') ? path : `/${path}`
-  return `${normalizeBaseUrl(baseUrl)}${sanitizedPath}`
-}
-
 export async function apiRequest<T>(
   path: string,
   init: RequestInit,
   options: RequestOptions = {},
 ): Promise<T> {
   const fetchImpl = options.fetchImpl ?? fetch
-  const baseUrl = options.baseUrl ?? DEFAULT_API_BASE_URL
+  const baseUrl = options.baseUrl
   const headers = new Headers(init.headers)
   const method = init.method ?? 'GET'
   const isQuery = method === 'GET'
@@ -93,7 +94,7 @@ export async function apiRequest<T>(
     let response: Response
 
     try {
-      response = await fetchImpl(buildUrl(baseUrl, path), {
+      response = await fetchImpl(apiUrl(path, baseUrl), {
         ...init,
         headers,
         signal: controller.signal,
@@ -105,7 +106,7 @@ export async function apiRequest<T>(
       }
       const apiError = new ApiError(
         0,
-        `Unable to reach the API at ${baseUrl}. Check that the backend is running and CORS allows this origin.`,
+        `Unable to reach the API at ${baseUrl ?? 'the configured API base URL'}. Check that the backend is running and CORS allows this origin.`,
         error,
       )
       reportError(apiError, 'http', 'error', { path, method })
@@ -138,40 +139,55 @@ export async function apiRequest<T>(
     if (!response.ok) {
       const errorBody = parsedResponse.data ?? parsedResponse.raw
       const parsed = parseApiError(errorBody, response.status)
-      const apiError = new ApiError(response.status, parsed.message, errorBody)
-      
-      reportError(apiError, 'http', response.status >= 500 ? 'error' : 'warning', {
-        path,
-        method: init.method ?? 'GET',
-        status: response.status,
-        contentType: parsedResponse.contentType,
-        bodyPreview: parsedResponse.preview,
-      })
+      const isRateLimited = response.status === 429
+      const retryAfterMs = isRateLimited
+        ? getRetryAfterMs(response.headers, errorBody)
+        : undefined
+      const apiError = new ApiError(
+        response.status,
+        parsed.message,
+        errorBody,
+        retryAfterMs,
+      )
 
-      // Check if retryable: retry on 5xx, 408, 429. Do NOT retry client errors (4xx non-retryable) on invalid content-type.
-      const isRetryable = response.status >= 500 || response.status === 408 || response.status === 429
-      if (isRetryable) {
-        throw apiError // Let retry logic handle it
-      }
-      
+      // Throttling is an expected, user-actionable condition — report it as a
+      // warning rather than a server error, with the wait window attached.
+      reportError(
+        apiError,
+        'http',
+        isRateLimited ? 'warning' : response.status >= 500 ? 'error' : 'warning',
+        {
+          path,
+          method: init.method ?? 'GET',
+          status: response.status,
+          contentType: parsedResponse.contentType,
+          bodyPreview: parsedResponse.preview,
+          ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+        },
+      )
+
+      // Always throw; the rate-limit-aware retry policy decides whether this
+      // particular request is safe to replay.
       throw apiError
     }
 
     return parsedResponse.data as T
   }
 
-  try {
-    if (options.retry) {
-      return await withRetry(executeRequest, {
-        ...options.retry,
-        onRetry: (attempt, error) => {
-          console.log(`Retrying request (attempt ${attempt})...`)
-          options.retry?.onRetry?.(attempt, error)
-        },
-      })
-    }
+  const retryOptions = buildRateLimitRetryOptions(method, path, options.retry)
 
-    return await executeRequest()
+  try {
+    return await withRetry(executeRequest, {
+      ...retryOptions,
+      onRetry: (attempt, error) => {
+        if (isRateLimitError(error)) {
+          console.log(`Rate limited on ${method} ${path}; retrying after Retry-After.`)
+        } else {
+          console.log(`Retrying request (attempt ${attempt})...`)
+        }
+        options.retry?.onRetry?.(attempt, error)
+      },
+    })
   } finally {
     clearTimeout(timeoutId)
     if (cancelOnRouteChange) {

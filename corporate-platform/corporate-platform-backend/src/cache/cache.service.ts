@@ -2,6 +2,8 @@ import { Injectable, Logger } from '@nestjs/common';
 import { RedisService } from './redis.service';
 import { CacheEvictOptions, CacheStats } from './cache.interfaces';
 import { CACHE_STATS_KEY } from './cache.constants';
+
+const HORIZON_CURSOR_KEY = 'horizon:listener:last_cursor';
 import { gzipSync, gunzipSync } from 'zlib';
 
 @Injectable()
@@ -115,6 +117,37 @@ export class CacheService {
     }
   }
 
+  /**
+   * Atomically set a key only if it does not already exist, with a TTL.
+   * Uses Redis `SET key value NX EX ttl` under the hood.
+   *
+   * @returns `true` if the key was set (caller wins the claim),
+   *          `false` if the key already existed (another caller owns it),
+   *          `undefined` if Redis is unavailable.
+   */
+  async setNX<T>(
+    key: string,
+    value: T,
+    ttlSeconds: number,
+  ): Promise<boolean | undefined> {
+    const payloadString = JSON.stringify(value);
+    let compressed = false;
+    let data: string;
+    const buffer = Buffer.from(payloadString, 'utf8');
+    if (buffer.length > 1024) {
+      compressed = true;
+      data = gzipSync(buffer).toString('base64');
+    } else {
+      data = buffer.toString('utf8');
+    }
+    const envelope = JSON.stringify({ compressed, data });
+    return this.withClient<boolean>(async (c) => {
+      const result = await c.set(key, envelope, 'EX', ttlSeconds, 'NX');
+      // Redis returns 'OK' on success, null if key already exists
+      return result === 'OK';
+    });
+  }
+
   async del(key: string): Promise<void> {
     await this.withClient((c) => c.del(key));
   }
@@ -161,6 +194,26 @@ export class CacheService {
 
   async warmup(): Promise<void> {
     await this.withClient(async () => undefined);
+  }
+
+  /**
+   * Persist the last successfully processed Horizon paging token so a
+   * restarted listener can resume from it instead of 'now'.
+   * No TTL: the cursor must survive until it is overwritten.
+   */
+  async setHorizonCursor(cursor: string): Promise<void> {
+    await this.withClient((c) => c.set(HORIZON_CURSOR_KEY, cursor));
+  }
+
+  /**
+   * Returns the persisted Horizon paging token, or undefined on first-ever
+   * startup (when no cursor has been stored yet) or if Redis is unavailable.
+   */
+  async getHorizonCursor(): Promise<string | undefined> {
+    const raw = await this.withClient<string | null>((c) =>
+      c.get(HORIZON_CURSOR_KEY),
+    );
+    return raw ?? undefined;
   }
 
   async getStats(): Promise<CacheStats> {
