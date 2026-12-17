@@ -756,6 +756,7 @@ func runAllMigrations(db *gorm.DB) error {
 		// Auth models
 		&auth.User{},
 		&auth.UserSession{},
+		&auth.UsedRefreshToken{},
 		&auth.UserWallet{},
 		&auth.AuthToken{},
 		&auth.RolePermission{},

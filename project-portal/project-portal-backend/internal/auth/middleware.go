@@ -61,6 +61,9 @@ func AuthMiddleware(tm *TokenManager) gin.HandlerFunc {
 		if walletAddress, ok := claims["wallet_address"].(string); ok {
 			c.Set("wallet_address", walletAddress)
 		}
+		if sessionID, ok := claims["session_id"].(string); ok {
+			c.Set("session_id", sessionID)
+		}
 
 		// Set the token in context for logout purposes
 		c.Set("access_token", tokenStr)
