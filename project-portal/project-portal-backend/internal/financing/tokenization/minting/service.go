@@ -2,7 +2,7 @@ package minting
 
 import (
 	"context"
-	"crypto/sha256"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log"
@@ -25,6 +25,7 @@ import (
 	oteltrace "go.opentelemetry.io/otel/trace"
 	"gorm.io/gorm"
 
+	"carbon-scribe/project-portal/project-portal-backend/internal/geospatial"
 	"carbon-scribe/project-portal/project-portal-backend/internal/observability"
 )
 
@@ -74,10 +75,15 @@ type service struct {
 	db             *gorm.DB
 	contractClient CarbonAssetContractClient
 	capValidator   *CapValidator
+	boundaries     boundaryRepository
 	retry          RetryPolicy
 	// network labels every MintedToken row this service creates (#794), so
 	// it's clear later which ledger a given TxHash belongs to.
 	network string
+}
+
+type boundaryRepository interface {
+	GetProjectGeometry(ctx context.Context, projectID uuid.UUID) (*geospatial.ProjectGeometry, error)
 }
 
 // retryPolicy returns the service's retry policy, normalised. A zero-value
@@ -101,6 +107,27 @@ func (s *service) SetRetryPolicy(policy RetryPolicy) {
 	s.retry = policy.normalized()
 }
 
+func (s *service) loadCanonicalBoundary(ctx context.Context, projectID uuid.UUID) (*geospatial.ProjectGeometry, []byte, [32]byte, error) {
+	boundary, err := s.boundaries.GetProjectGeometry(ctx, projectID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil, [32]byte{}, fmt.Errorf("project %s has no registered boundary", projectID)
+		}
+		return nil, nil, [32]byte{}, fmt.Errorf("load registered boundary for project %s: %w", projectID, err)
+	}
+	if boundary == nil || len(boundary.GeometryGeoJSON) == 0 {
+		return nil, nil, [32]byte{}, fmt.Errorf("project %s has no registered boundary", projectID)
+	}
+	if !boundary.IsValid {
+		return nil, nil, [32]byte{}, fmt.Errorf("project %s has an invalid registered boundary", projectID)
+	}
+	canonical, hash, err := CanonicalizeBoundary(boundary.GeometryGeoJSON)
+	if err != nil {
+		return nil, nil, [32]byte{}, fmt.Errorf("canonicalize registered boundary for project %s: %w", projectID, err)
+	}
+	return boundary, canonical, hash, nil
+}
+
 type CarbonAssetContractClient interface {
 	Mint(ctx context.Context, owner string, metadata CarbonAssetMetadata) (tokenID int, txHash string, err error)
 }
@@ -110,20 +137,25 @@ type CarbonAssetContractClient interface {
 // handle the error it can return) or inject an explicit mock/fake for tests.
 // NewService itself performs no env-based fallback, so production wiring can
 // never silently degrade to the mock client.
+// boundaries must read the project's current registered geometry.
 //
 // network (#794) is recorded on every MintedToken this service creates —
 // pass the same network passphrase/label used to construct client, e.g.
 // cfg.Soroban.NetworkPassphrase.
-func NewService(db *gorm.DB, client CarbonAssetContractClient, capValidator *CapValidator, network string) Service {
+func NewService(db *gorm.DB, client CarbonAssetContractClient, capValidator *CapValidator, network string, boundaries boundaryRepository) Service {
 	if client == nil {
 		panic("minting: NewService requires a non-nil CarbonAssetContractClient; " +
 			"construct one via NewContractClientFromEnv and handle its error, " +
 			"or pass an explicit client for tests")
 	}
+	if boundaries == nil {
+		panic("minting: NewService requires a project boundary repository")
+	}
 	return &service{
 		db:             db,
 		contractClient: client,
 		capValidator:   capValidator,
+		boundaries:     boundaries,
 		retry:          RetryPolicyFromEnv(),
 		network:        network,
 	}
@@ -188,6 +220,16 @@ func (s *service) processMintingJob(ctx context.Context, job *MintingJob, method
 	job.Status = "processing"
 	s.db.WithContext(ctx).Save(job)
 
+	boundary, canonicalBoundary, geoHash, err := s.loadCanonicalBoundary(ctx, job.ProjectID)
+	if err != nil {
+		job.Status = "failed"
+		job.Error = err.Error()
+		s.db.WithContext(ctx).Save(job)
+		jobSpan.RecordError(err)
+		jobSpan.SetStatus(codes.Error, err.Error())
+		return
+	}
+
 	// Mint to the project's own registered Stellar wallet (#793) — never a
 	// single environment-configured fallback shared by every project.
 	ownerAddress, ownerErr := resolveOwnerAddress(walletAddress)
@@ -199,10 +241,6 @@ func (s *service) processMintingJob(ctx context.Context, job *MintingJob, method
 		jobSpan.SetStatus(codes.Error, ownerErr.Error())
 		return
 	}
-
-	// Calculate a simple GeoHash if not available (Placeholder)
-	// In a real app, this would be the actual geospatial hash of the project boundaries
-	geoHash := sha256.Sum256([]byte(job.ProjectID.String()))
 
 	metadata := CarbonAssetMetadata{
 		ProjectID:     job.ProjectID.String(),
@@ -277,16 +315,21 @@ func (s *service) processMintingJob(ctx context.Context, job *MintingJob, method
 			job.TxHash = mintedTxHash
 			s.db.WithContext(dbCtx).Save(job)
 
+			boundaryID := boundary.ID
+			boundaryVersion := boundary.Version
 			mintedToken := &MintedToken{
-				JobID:         job.ID,
-				TokenID:       mintedTokenID,
-				TxHash:        mintedTxHash,
-				IsMock:        isMockContractClient(s.contractClient),
-				ProjectID:     job.ProjectID,
-				VintageYear:   int(metadata.VintageYear),
-				MethodologyID: int(metadata.MethodologyID),
-				Network:       s.network,
-				OwnerAddress:  ownerAddress,
+				JobID:             job.ID,
+				TokenID:           mintedTokenID,
+				TxHash:            mintedTxHash,
+				IsMock:            isMockContractClient(s.contractClient),
+				ProjectID:         job.ProjectID,
+				VintageYear:       int(metadata.VintageYear),
+				MethodologyID:     int(metadata.MethodologyID),
+				Network:           s.network,
+				OwnerAddress:      ownerAddress,
+				BoundaryID:        &boundaryID,
+				BoundaryVersion:   &boundaryVersion,
+				CanonicalBoundary: canonicalBoundary,
 			}
 			s.db.WithContext(dbCtx).Create(mintedToken)
 			dbSpan.End()

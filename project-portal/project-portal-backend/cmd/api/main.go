@@ -234,7 +234,8 @@ func main() {
 	}
 
 	mintingCapValidator := minting.NewCapValidator(methodologyCapService)
-	mintingService := minting.NewService(db, mintingContractClient, mintingCapValidator, cfg.Soroban.NetworkPassphrase)
+	geospatialRepo := geospatial.NewRepository(db)
+	mintingService := minting.NewService(db, mintingContractClient, mintingCapValidator, cfg.Soroban.NetworkPassphrase, geospatialRepo)
 
 	// Apply the configured minting retry policy (exponential backoff with
 	// jitter). NewService already resolves this from the environment; this
@@ -293,7 +294,6 @@ func main() {
 	collaborationService := collaboration.NewService(collaborationRepo)
 	collaborationHandler := collaboration.NewHandler(collaborationService)
 
-	geospatialRepo := geospatial.NewRepository(db)
 	geospatialService := geospatial.NewService(geospatialRepo, db)
 	geospatialHandler := geospatial.NewHandler(geospatialService)
 	financingRepo := financing.NewRepository(db)
