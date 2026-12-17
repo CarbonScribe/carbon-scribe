@@ -70,6 +70,7 @@ type Config struct {
 	RateLimit           RateLimitConfig
 	Soroban             SorobanConfig
 	CORS                CORSConfig
+	Security            SecurityConfig
 	Notifications       NotificationsConfig
 	MQTT                MQTTConfig
 	SES                 SESConfig
@@ -216,6 +217,14 @@ type SorobanConfig struct {
 	NetworkPassphrase   string
 	CarbonAssetContract string
 	InventoryCacheTTL   string
+}
+
+// SecurityConfig holds HTTP security response header settings (#896).
+type SecurityConfig struct {
+	// HSTSOnHTTPS enables Strict-Transport-Security on HTTPS requests (via
+	// TLS or X-Forwarded-Proto: https) even outside production. Production
+	// mode (!Debug) always emits Strict-Transport-Security.
+	HSTSOnHTTPS bool
 }
 
 // CORSConfig holds the explicit cross-origin allowlist (#798). AllowedOrigins
@@ -416,6 +425,9 @@ func Load() (*Config, error) {
 		},
 		CORS: CORSConfig{
 			AllowedOrigins: parsedCORSOrigins,
+		},
+		Security: SecurityConfig{
+			HSTSOnHTTPS: strings.EqualFold(strings.TrimSpace(getEnvOrDefault("SECURITY_HSTS_ON_HTTPS", "true")), "true"),
 		},
 		SES: SESConfig{
 			FromAddress: os.Getenv("SES_FROM_ADDRESS"),
