@@ -151,7 +151,7 @@ export class ScheduleService {
     const prisma = this.prisma as any;
     return prisma.retirementSchedule.update({
       where: { id: existing.id },
-      data: { isActive: false },
+      data: { isActive: false, pausedReason: 'Paused manually' },
     });
   }
 
@@ -162,19 +162,21 @@ export class ScheduleService {
       where: { id: existing.id },
       data: {
         isActive: true,
+        pausedReason: null,
         nextRunDate:
           existing.nextRunDate < new Date() ? new Date() : existing.nextRunDate,
       } as any,
     });
   }
 
-  async getExecutions(companyId: string, id: string) {
+  async getExecutions(companyId: string, id: string, status?: string) {
     await this.getById(companyId, id);
     const prisma = this.prisma as any;
     return prisma.scheduleExecution.findMany({
       where: {
         scheduleId: id,
         schedule: { companyId },
+        ...(status ? { status } : {}),
       },
       orderBy: { createdAt: 'desc' },
     });
