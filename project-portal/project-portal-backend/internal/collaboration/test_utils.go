@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -309,12 +310,29 @@ func (f *FakeCollaborationRepo) CreateComment(ctx context.Context, comment *Comm
 	defer f.mu.Unlock()
 
 	if comment.ID == "" {
-		comment.ID = "comment-1"
+		comment.ID = "comment-" + strconv.Itoa(len(f.Comments)+1)
 	}
 	clone := *comment
 	f.CreatedComment = &clone
 	f.Comments = append(f.Comments, clone)
 	return nil
+}
+
+// GetComment mirrors the repository's soft-delete-excludes semantics (#898).
+func (f *FakeCollaborationRepo) GetComment(ctx context.Context, commentID string) (*Comment, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+
+	for _, comment := range f.Comments {
+		if comment.ID == commentID {
+			if comment.DeletedAt.Valid {
+				return nil, errors.New("comment not found")
+			}
+			clone := comment
+			return &clone, nil
+		}
+	}
+	return nil, errors.New("comment not found")
 }
 
 func (f *FakeCollaborationRepo) ListComments(ctx context.Context, projectID string, limit, offset int) ([]Comment, error) {
