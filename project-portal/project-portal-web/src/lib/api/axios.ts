@@ -1,3 +1,4 @@
+import { validateApiBaseUrl } from "@/lib/config/apiUrl";
 import { showErrorToast } from "@/lib/utils/toast";
 import axios, { AxiosError, AxiosRequestConfig } from "axios";
 import {
@@ -24,8 +25,10 @@ declare module "axios" {
 }
 
 
-const RAW_API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_BASE_URL?.trim() || "http://localhost:8080";
+const RAW_API_BASE_URL = validateApiBaseUrl(
+  process.env.NEXT_PUBLIC_API_BASE_URL?.trim() || "http://localhost:8080",
+  { label: "NEXT_PUBLIC_API_BASE_URL" },
+);
 
 export const API_BASE_URL = RAW_API_BASE_URL.endsWith("/api/v1")
   ? RAW_API_BASE_URL
