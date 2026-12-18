@@ -17,6 +17,14 @@ type MockRepository struct {
 	mock.Mock
 }
 
+func (m *MockRepository) GetComment(ctx context.Context, commentID string) (*Comment, error) {
+	args := m.Called(ctx, commentID)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).(*Comment), args.Error(1)
+}
+
 func (m *MockRepository) ProjectExists(ctx context.Context, projectID string) (bool, error) {
 	args := m.Called(ctx, projectID)
 	return args.Bool(0), args.Error(1)
