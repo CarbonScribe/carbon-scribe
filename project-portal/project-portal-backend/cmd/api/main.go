@@ -297,7 +297,7 @@ func main() {
 	geospatialService := geospatial.NewService(geospatialRepo, db)
 	geospatialHandler := geospatial.NewHandler(geospatialService)
 	financingRepo := financing.NewRepository(db)
-	financingService := financing.NewService(financingRepo, methodologyService, methodologyCapService, authRepo, cfg.Soroban.RPCURL, cfg.Soroban.NetworkPassphrase)
+	financingService := financing.NewService(financingRepo, methodologyService, methodologyCapService, authRepo, cfg.Soroban.RPCURL, cfg.Soroban.NetworkPassphrase, collaborationSellerAuthorizer{repo: collaborationRepo})
 	financingHandler := financing.NewHandler(financingService).WithRateLimiter(rateLimiter).WithRateLimiter(rateLimiter)
 	settingsRepo := settings.NewRepository(db)
 	settingsService, err := settings.NewService(settingsRepo, settings.Config{
