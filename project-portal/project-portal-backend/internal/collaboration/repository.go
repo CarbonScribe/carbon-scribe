@@ -40,6 +40,7 @@ type Repository interface {
 
 	// Comment
 	CreateComment(ctx context.Context, comment *Comment) error
+	GetComment(ctx context.Context, commentID string) (*Comment, error)
 	ListComments(ctx context.Context, projectID string, limit, offset int) ([]Comment, error)
 	CountComments(ctx context.Context, projectID string) (int64, error)
 
@@ -242,6 +243,17 @@ func (r *repository) CountActivities(ctx context.Context, projectID string) (int
 
 func (r *repository) CreateComment(ctx context.Context, comment *Comment) error {
 	return r.db.WithContext(ctx).Create(comment).Error
+}
+
+// GetComment fetches a comment by ID. Soft-deleted comments are excluded by
+// GORM's default scope, so a deleted parent surfaces the same way as a
+// missing one (#898).
+func (r *repository) GetComment(ctx context.Context, commentID string) (*Comment, error) {
+	var comment Comment
+	if err := r.db.WithContext(ctx).Where("id = ?", commentID).First(&comment).Error; err != nil {
+		return nil, err
+	}
+	return &comment, nil
 }
 
 func (r *repository) ListComments(ctx context.Context, projectID string, limit, offset int) ([]Comment, error) {
