@@ -126,10 +126,14 @@ func (r *RevenueDistribution) BeforeCreate(tx *gorm.DB) (err error) {
 }
 
 type PaymentTransaction struct {
-	ID                     uuid.UUID         `json:"id" gorm:"type:uuid;primaryKey;default:gen_random_uuid()"`
-	ExternalID             string            `json:"external_id" gorm:"size:100;uniqueIndex"`
-	UserID                 *uuid.UUID        `json:"user_id" gorm:"type:uuid;index"`
-	ProjectID              *uuid.UUID        `json:"project_id" gorm:"type:uuid;index"`
+	ID         uuid.UUID  `json:"id" gorm:"type:uuid;primaryKey;default:gen_random_uuid()"`
+	ExternalID string     `json:"external_id" gorm:"size:100;uniqueIndex"`
+	UserID     *uuid.UUID `json:"user_id" gorm:"type:uuid;index"`
+	ProjectID  *uuid.UUID `json:"project_id" gorm:"type:uuid;index"`
+	// ForwardSaleID, when set, marks this payment as the deposit for a
+	// forward sale agreement (#897) — the only path that can mark a
+	// deposit paid is a completed payment matching this link.
+	ForwardSaleID          *uuid.UUID        `json:"forward_sale_id,omitempty" gorm:"type:uuid;index"`
 	Amount                 float64           `json:"amount" gorm:"type:numeric(14,4);not null"`
 	Currency               string            `json:"currency" gorm:"size:3;not null"`
 	PaymentMethod          string            `json:"payment_method" gorm:"size:50;not null"`
@@ -215,26 +219,31 @@ type TraceabilityResponse struct {
 	MintedAt           time.Time `json:"minted_at"`
 }
 
+// CreateForwardSaleRequest intentionally has no deposit/signature fields —
+// agreements are always created pending, unsigned and unpaid (#897). A
+// signature is recorded only via POST /forward-sales/:id/sign for the
+// authenticated caller, and the deposit only from a verified payment.
 type CreateForwardSaleRequest struct {
-	ProjectID         uuid.UUID         `json:"project_id" binding:"required"`
-	BuyerID           uuid.UUID         `json:"buyer_id" binding:"required"`
-	VintageYear       int               `json:"vintage_year" binding:"required"`
-	TonsCommitted     float64           `json:"tons_committed" binding:"required,gt=0"`
-	PricePerTon       float64           `json:"price_per_ton" binding:"required,gt=0"`
-	Currency          string            `json:"currency"`
-	DeliveryDate      string            `json:"delivery_date" binding:"required"`
-	DepositPercent    float64           `json:"deposit_percent" binding:"required,gte=0,lte=100"`
-	PaymentSchedule   datatypes.JSONMap `json:"payment_schedule"`
-	ContractHash      string            `json:"contract_hash"`
-	SignedBySeller    bool              `json:"signed_by_seller"`
-	SignedByBuyer     bool              `json:"signed_by_buyer"`
-	DepositPaid       bool              `json:"deposit_paid"`
-	DepositExternalID string            `json:"deposit_external_id"`
+	ProjectID       uuid.UUID         `json:"project_id" binding:"required"`
+	BuyerID         uuid.UUID         `json:"buyer_id" binding:"required"`
+	VintageYear     int               `json:"vintage_year" binding:"required"`
+	TonsCommitted   float64           `json:"tons_committed" binding:"required,gt=0"`
+	PricePerTon     float64           `json:"price_per_ton" binding:"required,gt=0"`
+	Currency        string            `json:"currency"`
+	DeliveryDate    string            `json:"delivery_date" binding:"required"`
+	DepositPercent  float64           `json:"deposit_percent" binding:"required,gte=0,lte=100"`
+	PaymentSchedule datatypes.JSONMap `json:"payment_schedule"`
+	// ContractHash, if set, must be a hex-encoded SHA-256 digest (#897).
+	ContractHash string `json:"contract_hash"`
 }
 
 type InitiatePaymentRequest struct {
-	UserID          *uuid.UUID        `json:"user_id"`
-	ProjectID       *uuid.UUID        `json:"project_id"`
+	UserID    *uuid.UUID `json:"user_id"`
+	ProjectID *uuid.UUID `json:"project_id"`
+	// ForwardSaleID, when set, tags this payment as the deposit for that
+	// forward sale agreement (#897), so a later completed webhook can
+	// verify and mark the deposit paid.
+	ForwardSaleID   *uuid.UUID        `json:"forward_sale_id,omitempty"`
 	Amount          float64           `json:"amount" binding:"required,gt=0"`
 	Currency        string            `json:"currency" binding:"required"`
 	PaymentMethod   string            `json:"payment_method" binding:"required"`
