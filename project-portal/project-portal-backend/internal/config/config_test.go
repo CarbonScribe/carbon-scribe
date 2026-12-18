@@ -335,6 +335,22 @@ func TestLoad_DevelopmentDefaultsPassValidation(t *testing.T) {
 	require.NoError(t, cfg.Validate())
 }
 
+func TestLoad_SecurityHSTSOnHTTPSConfig(t *testing.T) {
+	t.Setenv("DEBUG", "true")
+	t.Setenv("SERVER_MODE", "development")
+	t.Setenv("DATABASE_URL", "postgres://user:password@localhost:5432/carbonscribe?sslmode=disable")
+
+	t.Setenv("SECURITY_HSTS_ON_HTTPS", "")
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.True(t, cfg.Security.HSTSOnHTTPS)
+
+	t.Setenv("SECURITY_HSTS_ON_HTTPS", "false")
+	cfg, err = Load()
+	require.NoError(t, err)
+	require.False(t, cfg.Security.HSTSOnHTTPS)
+}
+
 func TestLoad_InventoryUseMockValidation(t *testing.T) {
 	t.Setenv("DEBUG", "false")
 	t.Setenv("SERVER_MODE", "production")

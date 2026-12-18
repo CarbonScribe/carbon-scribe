@@ -531,6 +531,14 @@ func main() {
 
 	router := gin.Default()
 
+	// Set defensive HTTP security response headers on every route (#896),
+	// registered immediately after the router is created so early middleware
+	// rejections (413, 403 CORS) and health checks carry them too.
+	router.Use(security.SecurityHeaders(security.SecurityHeadersConfig{
+		IsProduction: isProduction,
+		HSTSOnHTTPS:  cfg.Security.HSTSOnHTTPS,
+	}))
+
 	// Enforce a maximum request body size on every route (#797), registered
 	// right after the router is created so no other middleware ever gets a
 	// chance to buffer an oversized body first. MaxMultipartMemory is set to

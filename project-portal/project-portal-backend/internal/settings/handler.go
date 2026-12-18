@@ -224,6 +224,7 @@ func (h *Handler) exportProfile(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	c.Header("Content-Disposition", "attachment")
 	c.Data(http.StatusOK, contentType, payload)
 }
 
