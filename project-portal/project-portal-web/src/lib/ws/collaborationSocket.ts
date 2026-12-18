@@ -1,3 +1,4 @@
+import { validateApiBaseUrl, validateWebSocketBaseUrl } from '@/lib/config/apiUrl';
 import type { Comment } from '@/lib/store/collaboration/collaboration.types';
 
 type CommentEvent = {
@@ -21,10 +22,16 @@ let activeSubscription: CollaborationSocketSubscription | null = null;
 function getWebSocketUrl(projectId: string): string {
   const configuredUrl = process.env.NEXT_PUBLIC_COLLABORATION_WS_URL?.trim();
   if (configuredUrl) {
-    return `${configuredUrl.replace(/\/$/, '')}/${encodeURIComponent(projectId)}`;
+    const validated = validateWebSocketBaseUrl(configuredUrl, {
+      label: 'NEXT_PUBLIC_COLLABORATION_WS_URL',
+    });
+    return `${validated}/${encodeURIComponent(projectId)}`;
   }
 
-  const apiUrl = process.env.NEXT_PUBLIC_API_BASE_URL?.trim() || 'http://localhost:8080';
+  const apiUrl = validateApiBaseUrl(
+    process.env.NEXT_PUBLIC_API_BASE_URL?.trim() || 'http://localhost:8080',
+    { label: 'NEXT_PUBLIC_API_BASE_URL' },
+  );
   const url = new URL(apiUrl);
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
   url.pathname = `${url.pathname.replace(/\/$/, '')}/collaboration/projects/${encodeURIComponent(projectId)}/comments`;
