@@ -28,9 +28,15 @@ function getWebSocketUrl(projectId: string): string {
     return `${validated}/${encodeURIComponent(projectId)}`;
   }
 
+  // As in axios.ts, the HTTPS requirement only applies to an actually
+  // configured value, not the unvalidated localhost dev fallback (#900).
+  const configuredApiBaseUrl = process.env.NEXT_PUBLIC_API_BASE_URL?.trim();
   const apiUrl = validateApiBaseUrl(
-    process.env.NEXT_PUBLIC_API_BASE_URL?.trim() || 'http://localhost:8080',
-    { label: 'NEXT_PUBLIC_API_BASE_URL' },
+    configuredApiBaseUrl || 'http://localhost:8080',
+    {
+      label: 'NEXT_PUBLIC_API_BASE_URL',
+      ...(configuredApiBaseUrl ? {} : { isProduction: false }),
+    },
   );
   const url = new URL(apiUrl);
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
