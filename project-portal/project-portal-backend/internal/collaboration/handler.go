@@ -294,12 +294,24 @@ func (h *Handler) ListTasks(c *gin.Context) {
 }
 
 func (h *Handler) UpdateTask(c *gin.Context) {
+	actorUserID, err := authctx.GetUserIDFromContext(c)
+	if err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+
 	taskID := c.Param("id")
 	existing, err := h.service.GetTask(c.Request.Context(), taskID)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "task not found"})
 		return
 	}
+
+	if err := h.service.requireMember(c.Request.Context(), existing.ProjectID, actorUserID); err != nil {
+		c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+		return
+	}
+
 	var patch Task
 	if err := c.ShouldBindJSON(&patch); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
