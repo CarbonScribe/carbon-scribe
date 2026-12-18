@@ -57,6 +57,18 @@ func (s *Service) checkUserPermission(ctx context.Context, projectID, userID str
 	return errors.New("insufficient permissions")
 }
 
+// requireMember returns an error unless userID belongs to projectID.
+func (s *Service) requireMember(ctx context.Context, projectID, userID string) error {
+	isMember, err := s.repo.IsMember(ctx, projectID, userID)
+	if err != nil {
+		return err
+	}
+	if !isMember {
+		return errors.New("user is not a member of this project")
+	}
+	return nil
+}
+
 // InviteUser creates an invitation for a user
 func (s *Service) InviteUser(ctx context.Context, projectID, invitedByUserID, email, role string) (*ProjectInvitation, error) {
 	// Check permission: only owners and managers can invite users
@@ -133,6 +145,12 @@ func (s *Service) AddComment(ctx context.Context, req CreateCommentRequest, acto
 }
 
 func (s *Service) CreateTask(ctx context.Context, req CreateTaskRequest, actorUserID string) (*Task, error) {
+	if req.AssignedTo != nil && *req.AssignedTo != "" {
+		if err := s.requireMember(ctx, req.ProjectID, *req.AssignedTo); err != nil {
+			return nil, errors.New("assignee is not a member of this project")
+		}
+	}
+
 	task := &Task{
 		ProjectID:   req.ProjectID,
 		AssignedTo:  req.AssignedTo,
