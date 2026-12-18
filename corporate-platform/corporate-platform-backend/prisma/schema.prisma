@@ -732,6 +732,7 @@ model RetirementSchedule {
   nextRunDate      DateTime
   timezone         String?
   isActive         Boolean             @default(true)
+  pausedReason     String?
   createdAt        DateTime            @default(now())
   updatedAt        DateTime            @updatedAt
   lastRunDate      DateTime?
@@ -765,6 +766,7 @@ model ScheduleExecution {
   amountRetired Int?
   retirementIds String[]
   errorMessage  String?
+  errorCategory String?
   retryCount    Int                @default(0)
   nextRetryDate DateTime?
   /// Retry lease (#814): claimed atomically so a failed execution is retried

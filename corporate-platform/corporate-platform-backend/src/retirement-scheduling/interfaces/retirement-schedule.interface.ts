@@ -4,6 +4,14 @@ export type CreditSelectionMode = 'automatic' | 'specific' | 'portfolio-only';
 
 export type ScheduleRunStatus = 'success' | 'failed' | 'partial';
 
+export type ExecutionErrorCategory = 'transient' | 'permanent' | 'unknown';
+
+export type ScheduleExecutionStatus =
+  | 'processing'
+  | 'completed'
+  | 'failed'
+  | 'dead';
+
 export interface RetirementScheduleLike {
   id: string;
   companyId: string;
@@ -20,6 +28,7 @@ export interface RetirementScheduleLike {
   endDate?: Date | null;
   nextRunDate: Date;
   isActive: boolean;
+  pausedReason?: string | null;
   lastRunDate?: Date | null;
   lastRunStatus?: ScheduleRunStatus | null;
   runCount: number;

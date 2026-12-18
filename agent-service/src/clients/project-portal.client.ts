@@ -15,6 +15,7 @@ import {
 import {
   mockConfirmAlertResponse,
   mockMethodologies,
+  mockProject,
 } from "./project-portal.client.fixtures.js";
 
 // Thin HTTP client for project-portal-backend (Go). Agent tools call
@@ -22,7 +23,6 @@ import {
 // logic lives in one place.
 //
 // TODO: add the remaining endpoints agent tools need, e.g.:
-//   - getProject(projectId)
 //   - getMonitoringAlerts(projectId, since)
 //   - getSatelliteTimeseries(projectId, metric: "ndvi" | "biomass")
 // Outbound auth (agent-service authenticating itself to
@@ -43,6 +43,85 @@ http.interceptors.request.use((config) => {
   if (requestId) config.headers["x-request-id"] = requestId;
   return config;
 });
+
+const ProjectSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  type: z.string(),
+  location: z.string(),
+  area: z.number(),
+  start_date: z.coerce.date(),
+  farmers: z.number().int(),
+  carbon_credits: z.number().int(),
+  progress: z.number().int(),
+  icon: z.string(),
+  methodology_token_id: z.number().int(),
+  methodology_contract_id: z.string(),
+  status: z.string(),
+  stellar_wallet_address: z.string().optional(),
+  created_at: z.coerce.date(),
+  updated_at: z.coerce.date(),
+});
+
+export type Project = z.infer<typeof ProjectSchema>;
+
+export class ProjectNotFoundError extends Error {
+  constructor(public readonly projectId: string) {
+    super(`Project not found: ${projectId}`);
+    this.name = "ProjectNotFoundError";
+  }
+}
+
+// ---------------------------------------------------------------------------
+// getProject
+// ---------------------------------------------------------------------------
+
+/**
+ * Fetch a project by ID from project-portal-backend.
+ *
+ * Request: `GET /api/v1/projects/:id`.
+ * Response body: the project object returned by the backend.
+ *
+ * @throws {ProjectNotFoundError} when project-portal returns 404.
+ * @throws {z.ZodError} when the response body doesn't match the project shape.
+ */
+async function getProject(
+  projectId: string,
+  options: ClientCallOptions = {},
+): Promise<Project> {
+  if (env.mockProjectPortal) {
+    return mockProject;
+  }
+  const context: CallContext = {
+    clientName: "project-portal",
+    operation: "getProject",
+    method: "GET",
+    path: `/api/v1/projects/${encodeURIComponent(projectId)}`,
+    requestId: options.requestId,
+  };
+
+  let response;
+  try {
+    response = await requestWithLogging(context, () => http.get(context.path));
+  } catch (err) {
+    if (axios.isAxiosError(err) && err.response?.status === 404) {
+      throw new ProjectNotFoundError(projectId);
+    }
+    throw err;
+  }
+
+  const result = ProjectSchema.safeParse(response.data);
+  if (!result.success) {
+    logSchemaValidationError(
+      context,
+      response.status,
+      response.data,
+      result.error,
+    );
+    throw result.error;
+  }
+  return result.data;
+}
 
 // ---------------------------------------------------------------------------
 // getMethodologies
@@ -301,6 +380,7 @@ export function classifyConfirmAlertError(err: unknown): {
 
 export const projectPortalClient = {
   http,
+  getProject,
   getMethodologies,
   confirmAlert,
 };

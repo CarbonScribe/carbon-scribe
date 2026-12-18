@@ -7,6 +7,7 @@ import {
   Put,
   Patch,
   Post,
+  Query,
   UploadedFile,
   UseGuards,
   UseInterceptors,
@@ -79,8 +80,12 @@ export class SchedulingController {
   }
 
   @Get('retirement-schedules/:id/executions')
-  getExecutions(@CurrentUser() user: JwtPayload, @Param('id') id: string) {
-    return this.schedulingService.listExecutions(user.companyId, id);
+  getExecutions(
+    @CurrentUser() user: JwtPayload,
+    @Param('id') id: string,
+    @Query('status') status?: string,
+  ) {
+    return this.schedulingService.listExecutions(user.companyId, id, status);
   }
 
   @Post('retirement-batches')

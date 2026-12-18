@@ -21,7 +21,17 @@ func RegisterRoutes(v1 *gin.RouterGroup, h *Handler, maxUploadBytes int64) {
 		// Core CRUD
 		docs.POST("/upload", h.Upload)
 		docs.GET("", h.List)
-		docs.GET("/:id", h.Download)
+
+		downloads := docs.Group("")
+		downloads.Use(security.SecurityHeadersOverride(security.SecurityHeadersOverrideConfig{
+			ContentSecurityPolicy:     "default-src 'none'; sandbox; frame-ancestors 'none'",
+			CrossOriginResourcePolicy: "same-site",
+			ContentDisposition:        "attachment",
+		}))
+		{
+			downloads.GET("/:id", h.Download)
+		}
+
 		docs.GET("/:id/metadata", h.GetMetadata)
 		docs.DELETE("/:id", h.Delete)
 

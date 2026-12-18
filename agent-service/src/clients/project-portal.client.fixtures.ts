@@ -2,7 +2,34 @@ import type {
   ConfirmAlertPayload,
   ConfirmAlertResponse,
   Methodology,
+  Project,
 } from "./project-portal.client.js";
+
+export const mockProject: Project = {
+  id: "proj-fixture-1",
+  name: "Amazon Agroforestry Project",
+  type: "Agroforestry",
+  location: "Para, Brazil",
+  area: 1250.5,
+  start_date: new Date("2024-01-15T00:00:00.000Z"),
+  farmers: 45,
+  carbon_credits: 5000,
+  progress: 35,
+  icon: "tree",
+  methodology_token_id: 0,
+  methodology_contract_id: "",
+  status: "active",
+  created_at: new Date("2024-01-15T12:00:00.000Z"),
+  updated_at: new Date("2026-09-27T12:00:00.000Z"),
+};
+
+/** The raw wire-shape response body project-portal-backend would send. */
+export const mockProjectResponseBody = {
+  ...mockProject,
+  start_date: "2024-01-15T00:00:00.000Z",
+  created_at: "2024-01-15T12:00:00.000Z",
+  updated_at: "2026-09-27T12:00:00.000Z",
+};
 
 // Sample fixture data for exercising projectPortalClient.getMethodologies()
 // without a live project-portal-backend instance — used by this client's
