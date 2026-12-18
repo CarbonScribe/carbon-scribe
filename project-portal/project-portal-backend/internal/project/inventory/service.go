@@ -2,6 +2,7 @@ package inventory
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -22,6 +23,8 @@ type Service interface {
 	PurgeExpiredCache(ctx context.Context) (int64, error)
 	// CacheTTL returns the TTL applied to cache writes.
 	CacheTTL() time.Duration
+	// IsMock reports whether the inventory service is backed by the mock Soroban client.
+	IsMock() bool
 }
 
 type service struct {
@@ -80,7 +83,12 @@ func (s *service) GetInventorySummary(ctx context.Context, projectID uuid.UUID, 
 		return nil, fmt.Errorf("failed to sync inventory: %w", err)
 	}
 
-	return s.repo.GetInventorySummary(ctx, projectID)
+	summary, err := s.repo.GetInventorySummary(ctx, projectID)
+	if err != nil {
+		return nil, err
+	}
+	summary.IsMock = s.IsMock()
+	return summary, nil
 }
 
 func (s *service) ListCredits(ctx context.Context, projectID uuid.UUID, ownerAddress string, limit, offset int) (*CreditListResponse, error) {
@@ -130,7 +138,7 @@ func (s *service) GetCreditDetails(ctx context.Context, projectID uuid.UUID, tok
 	if err != nil {
 		status, statusErr := s.sorobanClient.GetStatus(ctx, tokenID)
 		if statusErr != nil {
-			return nil, fmt.Errorf("credit not found: %w", err)
+			return nil, fmt.Errorf("credit not found: %w", statusErr)
 		}
 		return s.fetchCreditFromChain(ctx, tokenID, status)
 	}
@@ -156,11 +164,19 @@ func (s *service) GetCreditDetails(ctx context.Context, projectID uuid.UUID, tok
 			MethodologyID: cache.MethodologyID,
 		},
 		LastSynced: cache.LastSynced,
+		IsMock:     s.IsMock(),
 	}, nil
 }
 
 func (s *service) GetCreditMetadata(ctx context.Context, tokenID uint32) (*CreditMetadata, error) {
-	return s.sorobanClient.GetMetadata(ctx, tokenID)
+	metadata, err := s.sorobanClient.GetMetadata(ctx, tokenID)
+	if err != nil {
+		return nil, err
+	}
+	if metadata != nil {
+		metadata.IsMock = s.IsMock()
+	}
+	return metadata, nil
 }
 
 func (s *service) SyncProjectInventory(ctx context.Context, projectID uuid.UUID, ownerAddress string) error {
@@ -181,6 +197,11 @@ func (s *service) SyncProjectInventory(ctx context.Context, projectID uuid.UUID,
 	for _, tokenID := range tokenIDs {
 		cache, err := s.fetchTokenData(ctx, projectID, tokenID, ownerAddress)
 		if err != nil {
+			var rpcErr *RPCError
+			var contractErr *ContractError
+			if errors.As(err, &rpcErr) || errors.As(err, &contractErr) {
+				return fmt.Errorf("failed to fetch token %d from contract: %w", tokenID, err)
+			}
 			continue
 		}
 		caches = append(caches, *cache)
@@ -206,6 +227,11 @@ func (s *service) CacheTTL() time.Duration {
 	return s.cacheTTL
 }
 
+// IsMock reports whether the inventory service is backed by the mock Soroban client.
+func (s *service) IsMock() bool {
+	return IsMockSorobanClient(s.sorobanClient)
+}
+
 func (s *service) fetchTokenData(ctx context.Context, projectID uuid.UUID, tokenID uint32, ownerAddress string) (*ProjectCreditCache, error) {
 	metadata, err := s.sorobanClient.GetMetadata(ctx, tokenID)
 	if err != nil {
@@ -217,8 +243,14 @@ func (s *service) fetchTokenData(ctx context.Context, projectID uuid.UUID, token
 		return nil, err
 	}
 
-	qualityScore, _ := s.sorobanClient.GetQualityScore(ctx, tokenID)
-	burned, _ := s.sorobanClient.IsBurned(ctx, tokenID)
+	qualityScore, err := s.sorobanClient.GetQualityScore(ctx, tokenID)
+	if err != nil {
+		return nil, err
+	}
+	burned, err := s.sorobanClient.IsBurned(ctx, tokenID)
+	if err != nil {
+		return nil, err
+	}
 
 	now := time.Now().UTC()
 	return &ProjectCreditCache{
@@ -241,8 +273,14 @@ func (s *service) fetchCreditFromChain(ctx context.Context, tokenID uint32, stat
 		return nil, err
 	}
 
-	qualityScore, _ := s.sorobanClient.GetQualityScore(ctx, tokenID)
-	burned, _ := s.sorobanClient.IsBurned(ctx, tokenID)
+	qualityScore, err := s.sorobanClient.GetQualityScore(ctx, tokenID)
+	if err != nil {
+		return nil, err
+	}
+	burned, err := s.sorobanClient.IsBurned(ctx, tokenID)
+	if err != nil {
+		return nil, err
+	}
 
 	return &CreditDetailResponse{
 		TokenID:      tokenID,
@@ -251,6 +289,7 @@ func (s *service) fetchCreditFromChain(ctx context.Context, tokenID uint32, stat
 		IsBurned:     burned,
 		Metadata:     *metadata,
 		LastSynced:   time.Now().UTC(),
+		IsMock:       s.IsMock(),
 	}, nil
 }
 
@@ -281,6 +320,7 @@ func (s *service) buildCreditListResponse(caches []ProjectCreditCache, total int
 		Limit:      limit,
 		Offset:     offset,
 		LastSynced: lastSynced,
+		IsMock:     s.IsMock(),
 	}, nil
 }
 

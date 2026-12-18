@@ -217,6 +217,7 @@ type SorobanConfig struct {
 	NetworkPassphrase   string
 	CarbonAssetContract string
 	InventoryCacheTTL   string
+	InventoryUseMock    bool
 }
 
 // SecurityConfig holds HTTP security response header settings (#896).
@@ -422,6 +423,7 @@ func Load() (*Config, error) {
 			NetworkPassphrase:   sorobanNetworkPassphrase,
 			CarbonAssetContract: getEnvOrDefault("CARBON_ASSET_CONTRACT_ID", "CAW7LUESK5RWH75W7IL64HYREFM5CPSFASBVVPVO2XOBC6AKHW4WJ6TM"),
 			InventoryCacheTTL:   getEnvOrDefault("INVENTORY_CACHE_TTL", "5m"),
+			InventoryUseMock:    strings.EqualFold(strings.TrimSpace(os.Getenv("INVENTORY_USE_MOCK")), "true"),
 		},
 		CORS: CORSConfig{
 			AllowedOrigins: parsedCORSOrigins,
@@ -516,6 +518,9 @@ func (c *Config) Validate() error {
 	}
 	if strings.TrimSpace(c.Soroban.NetworkPassphrase) == "" {
 		problems = append(problems, "STELLAR_NETWORK_PASSPHRASE must be set in production — there is no testnet fallback outside development mode")
+	}
+	if c.Soroban.InventoryUseMock {
+		problems = append(problems, "INVENTORY_USE_MOCK=true is not permitted in production — configure SOROBAN_RPC_URL, STELLAR_NETWORK_PASSPHRASE, and CARBON_ASSET_CONTRACT_ID instead")
 	}
 
 	// CORS allowed origins (#798) — an empty allowlist is how the previous
