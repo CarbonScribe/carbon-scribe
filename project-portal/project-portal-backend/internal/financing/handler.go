@@ -38,6 +38,7 @@ func (h *Handler) RegisterRoutes(v1 *gin.RouterGroup) {
 		financing.POST("/credits/mint", requirePermission("financing:mint"), h.mintCredits)
 		financing.GET("/credits/:id/status", requirePermission("financing:read"), h.creditStatus)
 		financing.POST("/credits/forward-sale", requirePermission("financing:sell"), h.createForwardSale)
+		financing.POST("/forward-sales/:id/sign", requirePermission("financing:sign"), h.signForwardSale)
 		financing.GET("/pricing/quote", requirePermission("financing:read"), h.getPriceQuote)
 
 		// initiate-payment: 5 requests per minute per user/IP
@@ -261,6 +262,28 @@ func (h *Handler) createForwardSale(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusCreated, agreement)
+}
+
+func (h *Handler) signForwardSale(c *gin.Context) {
+	agreementID, ok := parseUUIDParam(c, "id")
+	if !ok {
+		return
+	}
+	actorID, exists := c.Get("financing_user_id")
+	if !exists {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+	agreement, err := h.service.SignForwardSale(c.Request.Context(), agreementID, actorID.(uuid.UUID))
+	if err != nil {
+		if errors.Is(err, ErrNotPartyToAgreement) {
+			c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, agreement)
 }
 
 func (h *Handler) getPriceQuote(c *gin.Context) {
