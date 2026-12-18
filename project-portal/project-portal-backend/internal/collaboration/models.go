@@ -96,11 +96,14 @@ type ActivityLog struct {
 
 // Comment represents a comment on a project or resource
 type Comment struct {
-	ID          string         `gorm:"primaryKey;type:uuid;default:gen_random_uuid()" json:"id"`
-	ProjectID   string         `gorm:"type:uuid;index;not null" json:"project_id"`
-	UserID      string         `gorm:"type:uuid;index;not null" json:"user_id"`
-	ResourceID  *string        `gorm:"index" json:"resource_id,omitempty"` // Optional link to specific resource
-	ParentID    *string        `gorm:"index" json:"parent_id,omitempty"`   // For threading
+	ID         string  `gorm:"primaryKey;type:uuid;default:gen_random_uuid()" json:"id"`
+	ProjectID  string  `gorm:"type:uuid;index;not null" json:"project_id"`
+	UserID     string  `gorm:"type:uuid;index;not null" json:"user_id"`
+	ResourceID *string `gorm:"index" json:"resource_id,omitempty"` // Optional link to specific resource
+	ParentID   *string `gorm:"index" json:"parent_id,omitempty"`   // For threading
+	// Depth is the comment's distance from its thread root (root = 0, each
+	// reply is its parent's depth + 1), capped at GetMaxCommentDepth (#898).
+	Depth       int            `gorm:"default:0" json:"depth"`
 	Content     string         `gorm:"type:text;not null" json:"content"`
 	Mentions    []string       `gorm:"type:text[]" json:"mentions"`               // Array of User IDs
 	Attachments []string       `gorm:"type:text[]" json:"attachments"`            // Array of URLs
