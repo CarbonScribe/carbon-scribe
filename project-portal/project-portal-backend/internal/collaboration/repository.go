@@ -4,13 +4,19 @@ import (
 	"context"
 	"time"
 
+	"carbon-scribe/project-portal/project-portal-backend/internal/project"
+
 	"gorm.io/gorm"
 )
 
 type Repository interface {
+	// Project
+	ProjectExists(ctx context.Context, projectID string) (bool, error)
+
 	// Project Member
 	AddMember(ctx context.Context, member *ProjectMember) error
 	GetMember(ctx context.Context, projectID, userID string) (*ProjectMember, error)
+	IsMember(ctx context.Context, projectID, userID string) (bool, error)
 	ListMembers(ctx context.Context, projectID string, limit, offset int) ([]EnrichedProjectMember, error)
 	CountMembers(ctx context.Context, projectID string) (int64, error)
 	UpdateMember(ctx context.Context, member *ProjectMember) error
@@ -58,6 +64,16 @@ func NewRepository(db *gorm.DB) Repository {
 	return &repository{db: db}
 }
 
+// Project
+
+func (r *repository) ProjectExists(ctx context.Context, projectID string) (bool, error) {
+	var count int64
+	if err := r.db.WithContext(ctx).Model(&project.Project{}).Where("id = ?", projectID).Count(&count).Error; err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
 // Project Member
 
 func (r *repository) AddMember(ctx context.Context, member *ProjectMember) error {
@@ -70,6 +86,18 @@ func (r *repository) GetMember(ctx context.Context, projectID, userID string) (*
 		return nil, err
 	}
 	return &member, nil
+}
+
+// IsMember reports whether userID is a member of projectID, backed by the
+// (project_id, user_id) index on project_members.
+func (r *repository) IsMember(ctx context.Context, projectID, userID string) (bool, error) {
+	var count int64
+	if err := r.db.WithContext(ctx).Model(&ProjectMember{}).
+		Where("project_id = ? AND user_id = ?", projectID, userID).
+		Count(&count).Error; err != nil {
+		return false, err
+	}
+	return count > 0, nil
 }
 
 // GetEnrichedMember returns a single enriched project member with profile data
