@@ -57,6 +57,18 @@ func (s *Service) checkUserPermission(ctx context.Context, projectID, userID str
 	return errors.New("insufficient permissions")
 }
 
+// requireMember returns an error unless userID belongs to projectID.
+func (s *Service) requireMember(ctx context.Context, projectID, userID string) error {
+	isMember, err := s.repo.IsMember(ctx, projectID, userID)
+	if err != nil {
+		return err
+	}
+	if !isMember {
+		return errors.New("user is not a member of this project")
+	}
+	return nil
+}
+
 // InviteUser creates an invitation for a user
 func (s *Service) InviteUser(ctx context.Context, projectID, invitedByUserID, email, role string) (*ProjectInvitation, error) {
 	// Check permission: only owners and managers can invite users
@@ -105,11 +117,30 @@ func (s *Service) ListProjectActivities(ctx context.Context, projectID string, l
 }
 
 func (s *Service) AddComment(ctx context.Context, req CreateCommentRequest, actorUserID string) (*Comment, error) {
+	depth := 0
+	if req.ParentID != nil && *req.ParentID != "" {
+		parent, err := s.repo.GetComment(ctx, *req.ParentID)
+		if err != nil {
+			return nil, ErrCommentParentNotFound
+		}
+		if parent.ProjectID != req.ProjectID {
+			return nil, ErrCommentParentCrossProject
+		}
+		if req.ResourceID != nil && parent.ResourceID != nil && *req.ResourceID != *parent.ResourceID {
+			return nil, ErrCommentParentCrossResource
+		}
+		depth = parent.Depth + 1
+		if depth > GetMaxCommentDepth() {
+			return nil, ErrCommentDepthExceeded
+		}
+	}
+
 	comment := &Comment{
 		ProjectID:   req.ProjectID,
 		UserID:      actorUserID,
 		ResourceID:  req.ResourceID,
 		ParentID:    req.ParentID,
+		Depth:       depth,
 		Content:     req.Content,
 		Mentions:    req.Mentions,
 		Attachments: req.Attachments,
@@ -133,6 +164,12 @@ func (s *Service) AddComment(ctx context.Context, req CreateCommentRequest, acto
 }
 
 func (s *Service) CreateTask(ctx context.Context, req CreateTaskRequest, actorUserID string) (*Task, error) {
+	if req.AssignedTo != nil && *req.AssignedTo != "" {
+		if err := s.requireMember(ctx, req.ProjectID, *req.AssignedTo); err != nil {
+			return nil, errors.New("assignee is not a member of this project")
+		}
+	}
+
 	task := &Task{
 		ProjectID:   req.ProjectID,
 		AssignedTo:  req.AssignedTo,
@@ -428,6 +465,29 @@ func (s *Service) AddResource(ctx context.Context, req CreateResourceRequest, ac
 		CreatedAt: time.Now(),
 	})
 	return resource, nil
+}
+
+// Comment threading validation errors (#898). Handlers map these to 400;
+// anything else from AddComment is a genuine server error (500).
+var (
+	ErrCommentParentNotFound      = errors.New("parent comment not found")
+	ErrCommentParentCrossProject  = errors.New("parent comment belongs to a different project")
+	ErrCommentParentCrossResource = errors.New("parent comment belongs to a different resource")
+	ErrCommentDepthExceeded       = errors.New("comment nesting depth exceeds the maximum allowed")
+)
+
+// DefaultMaxCommentDepth is the default cap on reply nesting (root = 0).
+const DefaultMaxCommentDepth = 5
+
+// GetMaxCommentDepth returns the configured maximum comment nesting depth
+// from COLLABORATION_MAX_COMMENT_DEPTH, falling back to DefaultMaxCommentDepth.
+func GetMaxCommentDepth() int {
+	if v := os.Getenv("COLLABORATION_MAX_COMMENT_DEPTH"); v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil && parsed > 0 {
+			return parsed
+		}
+	}
+	return DefaultMaxCommentDepth
 }
 
 // DefaultMaxLimit is the default maximum limit for paginated list endpoints

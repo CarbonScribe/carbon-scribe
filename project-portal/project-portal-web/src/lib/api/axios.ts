@@ -1,3 +1,4 @@
+import { validateApiBaseUrl } from "@/lib/config/apiUrl";
 import { showErrorToast } from "@/lib/utils/toast";
 import axios, { AxiosError, AxiosRequestConfig } from "axios";
 import {
@@ -24,8 +25,18 @@ declare module "axios" {
 }
 
 
-const RAW_API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_BASE_URL?.trim() || "http://localhost:8080";
+// The HTTPS requirement only applies when NEXT_PUBLIC_API_BASE_URL is
+// actually configured — an unset var falls back to the localhost dev
+// default, which a CI "does it build" job also sees, so that default must
+// not be held to the production HTTPS rule (#900).
+const configuredApiBaseUrl = process.env.NEXT_PUBLIC_API_BASE_URL?.trim();
+const RAW_API_BASE_URL = validateApiBaseUrl(
+  configuredApiBaseUrl || "http://localhost:8080",
+  {
+    label: "NEXT_PUBLIC_API_BASE_URL",
+    ...(configuredApiBaseUrl ? {} : { isProduction: false }),
+  },
+);
 
 export const API_BASE_URL = RAW_API_BASE_URL.endsWith("/api/v1")
   ? RAW_API_BASE_URL

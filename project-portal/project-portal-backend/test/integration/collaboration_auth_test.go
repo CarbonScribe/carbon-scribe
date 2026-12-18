@@ -59,14 +59,14 @@ func TestCollaborationAuth_PermissionMatrix(t *testing.T) {
 		"DELETE /api/v1/collaboration/projects/p1/members/user123": {
 			"owner":       http.StatusOK,
 			"manager":     http.StatusOK,
-			"contributor": http.StatusInternalServerError, // Service layer permission check
-			"viewer":      http.StatusInternalServerError, // Service layer permission check
+			"contributor": http.StatusForbidden, // RequireProjectMember role check (#899)
+			"viewer":      http.StatusForbidden, // RequireProjectMember role check (#899)
 		},
 		"POST /api/v1/collaboration/projects/p1/invite": {
 			"owner":       http.StatusCreated,
 			"manager":     http.StatusCreated,
-			"contributor": http.StatusInternalServerError, // Service layer permission check
-			"viewer":      http.StatusInternalServerError, // Service layer permission check
+			"contributor": http.StatusForbidden, // RequireProjectMember role check (#899)
+			"viewer":      http.StatusForbidden, // RequireProjectMember role check (#899)
 		},
 		"GET /api/v1/collaboration/projects/p1/invitations": {
 			"owner":       http.StatusOK,
@@ -434,8 +434,8 @@ func TestCollaborationE2E_InvitationWorkflow(t *testing.T) {
 		resp := httptest.NewRecorder()
 		router.ServeHTTP(resp, req)
 
-		// Should fail at service layer due to permission check
-		assert.Equal(t, http.StatusInternalServerError, resp.Code)
+		// RequireProjectMember rejects non-manager roles before the handler runs (#899)
+		assert.Equal(t, http.StatusForbidden, resp.Code)
 	})
 }
 
@@ -495,8 +495,8 @@ func TestCollaborationE2E_MemberManagementWorkflow(t *testing.T) {
 		resp := httptest.NewRecorder()
 		router.ServeHTTP(resp, req)
 
-		// Should fail at service layer due to permission check
-		assert.Equal(t, http.StatusInternalServerError, resp.Code)
+		// RequireProjectMember rejects non-manager roles before the handler runs (#899)
+		assert.Equal(t, http.StatusForbidden, resp.Code)
 	})
 }
 
