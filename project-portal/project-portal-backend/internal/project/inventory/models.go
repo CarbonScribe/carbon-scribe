@@ -65,6 +65,7 @@ type CreditMetadata struct {
 	VintageYear   uint64 `json:"vintage_year"`
 	MethodologyID uint32 `json:"methodology_id"`
 	GeoHash       string `json:"geo_hash"`
+	IsMock        bool   `json:"is_mock,omitempty"`
 }
 
 // Credit represents a single carbon credit with full details
@@ -86,15 +87,17 @@ type InventorySummary struct {
 	LockedCredits  int64     `json:"locked_credits"`
 	ListedCredits  int64     `json:"listed_credits"`
 	LastSynced     time.Time `json:"last_synced"`
+	IsMock         bool      `json:"is_mock,omitempty"`
 }
 
 // CreditListResponse wraps a paginated list of credits
 type CreditListResponse struct {
-	Credits    []Credit `json:"credits"`
-	Total      int64    `json:"total"`
-	Limit      int      `json:"limit"`
-	Offset     int      `json:"offset"`
+	Credits    []Credit  `json:"credits"`
+	Total      int64     `json:"total"`
+	Limit      int       `json:"limit"`
+	Offset     int       `json:"offset"`
 	LastSynced time.Time `json:"last_synced"`
+	IsMock     bool      `json:"is_mock,omitempty"`
 }
 
 // CreditDetailResponse provides full credit details
@@ -106,6 +109,7 @@ type CreditDetailResponse struct {
 	IsBurned     bool           `json:"is_burned"`
 	Metadata     CreditMetadata `json:"metadata"`
 	LastSynced   time.Time      `json:"last_synced"`
+	IsMock       bool           `json:"is_mock,omitempty"`
 }
 
 // SyncStatus represents the sync state of the cache

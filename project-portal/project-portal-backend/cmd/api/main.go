@@ -392,7 +392,15 @@ func main() {
 	// Initialize inventory service for on-chain credit querying
 	inventoryCacheTTL := parseDuration(cfg.Soroban.InventoryCacheTTL, 5*time.Minute)
 	inventoryRepo := inventory.NewRepository(db)
-	sorobanClient := inventory.NewMockSorobanClient()
+	sorobanClient, err := inventory.NewSorobanClientFromConfig(isProduction, inventory.SorobanConfig{
+		RPCURL:            cfg.Soroban.RPCURL,
+		NetworkPassphrase: cfg.Soroban.NetworkPassphrase,
+		ContractID:        cfg.Soroban.CarbonAssetContract,
+		UseMock:           cfg.Soroban.InventoryUseMock,
+	})
+	if err != nil {
+		log.Fatalf("❌ Failed to configure inventory Soroban client: %v", err)
+	}
 	inventoryService := inventory.NewService(inventoryRepo, sorobanClient, inventoryCacheTTL)
 	inventoryHandler := inventory.NewHandler(inventoryService)
 	log.Println("✅ Credit inventory service initialized")
