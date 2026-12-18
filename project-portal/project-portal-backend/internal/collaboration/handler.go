@@ -1,6 +1,7 @@
 package collaboration
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"time"
@@ -140,7 +141,15 @@ func (h *Handler) CreateComment(c *gin.Context) {
 
 	comment, err := h.service.AddComment(c.Request.Context(), req, actorUserID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		switch {
+		case errors.Is(err, ErrCommentParentNotFound),
+			errors.Is(err, ErrCommentParentCrossProject),
+			errors.Is(err, ErrCommentParentCrossResource),
+			errors.Is(err, ErrCommentDepthExceeded):
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		default:
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		}
 		return
 	}
 
