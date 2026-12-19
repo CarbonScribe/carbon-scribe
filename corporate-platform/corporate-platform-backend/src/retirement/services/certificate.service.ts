@@ -3,10 +3,7 @@ import * as PDFDocument from 'pdfkit';
 import { CertificateData } from '../interfaces/certificate.interface';
 import { Response } from 'express';
 import { RetirementTrackerService } from '../../stellar/soroban/contracts/retirement-tracker.service';
-
-const STELLAR_EXPLORER_BASE =
-  process.env.STELLAR_EXPLORER_URL ||
-  'https://stellar.expert/explorer/public/tx';
+import { StellarExplorerService } from '../../stellar/explorer/stellar-explorer.service';
 
 @Injectable()
 export class CertificateService {
@@ -14,6 +11,7 @@ export class CertificateService {
 
   constructor(
     private readonly retirementTrackerService: RetirementTrackerService,
+    private readonly explorerService: StellarExplorerService,
   ) {}
 
   /** Fetch on-chain proof for a retirement transaction. Returns null if unavailable. */
@@ -54,6 +52,20 @@ export class CertificateService {
         align: 'center',
       })
       .moveDown(0.8);
+
+    if (data.isSimulated) {
+      doc
+        .fillColor('#b45309')
+        .fontSize(10)
+        .font('Helvetica-Bold')
+        .text(
+          'SIMULATED RETIREMENT — NOT YET VERIFIED ON-CHAIN',
+          { align: 'center' },
+        )
+        .fillColor('#444444')
+        .font('Helvetica')
+        .moveDown(0.5);
+    }
 
     // Divider
     doc
@@ -144,15 +156,17 @@ export class CertificateService {
 
     if (data.transactionHash) {
       doc.text(`Transaction Hash:  ${data.transactionHash}`).moveDown(0.2);
-      const explorerUrl = `${STELLAR_EXPLORER_BASE}/${data.transactionHash}`;
-      doc
-        .fillColor('#1a5c38')
-        .text(`Stellar Explorer:  ${explorerUrl}`, {
-          link: explorerUrl,
-          underline: true,
-        })
-        .fillColor('#444444')
-        .moveDown(0.2);
+      const explorerUrl = this.explorerService.txUrl(data.transactionHash);
+      if (explorerUrl) {
+        doc
+          .fillColor('#1a5c38')
+          .text(`Stellar Explorer:  ${explorerUrl}`, {
+            link: explorerUrl,
+            underline: true,
+          })
+          .fillColor('#444444')
+          .moveDown(0.2);
+      }
     }
 
     const contractId = this.retirementTrackerService.getContractId();

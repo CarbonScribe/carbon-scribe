@@ -12,6 +12,7 @@ import {
 import { useCorporate } from '@/contexts/CorporateContext'
 import StellarTransferPanel from '@/components/stellar/StellarTransferPanel'
 import RetirementSchedulingManager from '@/components/retirement/RetirementSchedulingManager'
+import BatchRetirementManager from '@/components/retirement/BatchRetirementManager'
 import InstantRetirementForm from '@/components/retirement/InstantRetirementForm'
 import RetirementHistory from '@/components/retirement/RetirementHistory'
 import RetirementCertificate from '@/components/retirement/RetirementCertificate'
@@ -140,6 +141,9 @@ export default function RetirementPage() {
 
           {/* Scheduled Retirement Manager */}
           <RetirementSchedulingManager />
+
+          {/* Batch Retirement Manager */}
+          <BatchRetirementManager />
 
           {/* Retirement History */}
           <RetirementHistory />

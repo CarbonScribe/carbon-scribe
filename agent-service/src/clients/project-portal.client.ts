@@ -5,6 +5,7 @@ import {
 } from "../shared/context/request-context.js";
 import { z } from "zod";
 import { env } from "../config/env.js";
+import { signServiceToken } from "../shared/auth/service-token.js";
 import type { ErrorCategory } from "../llm/errors.js";
 import {
   type ClientCallOptions,
@@ -25,22 +26,32 @@ import {
 // TODO: add the remaining endpoints agent tools need, e.g.:
 //   - getMonitoringAlerts(projectId, since)
 //   - getSatelliteTimeseries(projectId, metric: "ndvi" | "biomass")
-// Outbound auth (agent-service authenticating itself to
-// project-portal-backend) is a separate, not-yet-specified concern — out
-// of scope for issue #579, which replaced the shared-secret check on
-// agent-service's own inbound routes (see
-// shared/middleware/auth.middleware.ts). project-portal-backend has no
-// service-to-service auth guard today regardless of what header this
-// client sends, so there is nothing to authenticate against yet.
+// Outbound requests use a short-lived HS256 service token with issuer
+// "agent-service". project-portal-backend must register the matching
+// PROJECT_PORTAL_OUTBOUND_JWT_SECRET and enforce it with a service-token
+// guard on its internal and protected read routes.
 const http = axios.create({
   baseURL: env.projectPortalBaseUrl,
   timeout: env.upstreamHttpTimeoutMs,
 });
 
 http.interceptors.request.use((config) => {
+  if (env.mockProjectPortal) {
+    return config;
+  }
+  if (!env.projectPortalOutboundJwtSecret) {
+    throw new Error(
+      "Missing required env var: PROJECT_PORTAL_OUTBOUND_JWT_SECRET",
+    );
+  }
+
   const requestId = getRequestId();
   config.signal ??= getRequestContext()?.abortController.signal;
   if (requestId) config.headers["x-request-id"] = requestId;
+  config.headers.Authorization = `Bearer ${signServiceToken(
+    "agent-service",
+    env.projectPortalOutboundJwtSecret,
+  )}`;
   return config;
 });
 

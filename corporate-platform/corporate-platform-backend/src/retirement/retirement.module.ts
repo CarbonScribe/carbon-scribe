@@ -10,6 +10,7 @@ import { SecurityModule } from '../security/security.module';
 import { StellarModule } from '../stellar/stellar.module';
 import { SorobanModule } from '../stellar/soroban/soroban.module';
 import { RetirementRecordingService } from './retirement-recording/retirement-recording.service';
+import { RetirementChainRecorderService } from './services/retirement-chain-recorder.service';
 import { RetirementRecordingController } from './retirement-recording/retirement-recording.controller';
 import { RetirementEventListener } from '../stellar/soroban/events/retirement-event.listener';
 import { IdempotencyKeyService } from './idempotency/idempotency-key.service';
@@ -38,6 +39,7 @@ import { CreditModule } from '../credit/credit.module';
     RetirementEventListener,
     IdempotencyKeyService,
     IdempotencyInterceptor,
+    RetirementChainRecorderService,
   ],
   controllers: [RetirementController, RetirementRecordingController],
   exports: [
@@ -48,6 +50,7 @@ import { CreditModule } from '../credit/credit.module';
     PostPurchaseService,
     RetirementRecordingService,
     IdempotencyKeyService,
+    RetirementChainRecorderService,
   ],
 })
 export class RetirementModule {}

@@ -1,4 +1,4 @@
-import { getAccessToken } from '@/lib/auth/token-storage';
+import { authorizedFetch } from '@/lib/api/authorizedFetch';
 import { apiClient, ApiResponse } from './api-client';
 import {
   ComplianceCheckResult,
@@ -56,20 +56,11 @@ class ComplianceService {
     entityId: string,
   ): Promise<Blob | null> {
     try {
-      const token =
-        getAccessToken();
-      const headers: HeadersInit = {
-        Authorization: token ? `Bearer ${token}` : '',
-      };
-
       const url = apiUrl(
         `/compliance/report/${encodeURIComponent(entityId)}?format=pdf`,
       );
 
-      const response = await fetch(url, {
-        method: 'GET',
-        headers,
-      });
+      const response = await authorizedFetch(url, { method: 'GET' });
 
       if (!response.ok) {
         reportError(`Failed to export report: ${response.statusText}`, 'compliance.service', 'error', { entityId });

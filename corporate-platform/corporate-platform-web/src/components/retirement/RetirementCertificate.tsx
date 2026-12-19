@@ -1,6 +1,6 @@
 'use client';
 
-import { getAccessToken } from '@/lib/auth/token-storage';
+import { authorizedFetch } from '@/lib/api/authorizedFetch';
 import { useEffect, useState } from 'react';
 import {
   FileText,
@@ -55,12 +55,8 @@ export default function RetirementCertificate({
   async function handleDownload() {
     if (!record) return;
     const url = retirementService.getCertificateDownloadUrl(record.id);
-    const token =
-      getAccessToken();
 
-    const res = await fetch(url, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
+    const res = await authorizedFetch(url);
     if (!res.ok) return;
 
     const blob = await res.blob();

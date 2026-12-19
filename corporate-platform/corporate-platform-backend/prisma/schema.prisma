@@ -229,6 +229,12 @@ model Retirement {
   transactionHash String?
   transactionUrl  String?
   verifiedAt      DateTime?
+  // simulated | pending | confirmed | failed — see #915. `simulated` means no
+  // real on-chain call was made (STELLAR_SIGNING_MODE=simulate); `pending`
+  // means a real call was submitted but not yet confirmed by the reconciliation
+  // sweep (#515); `confirmed` means it was; `failed` means the chain rejected it.
+  chainStatus String  @default("simulated")
+  isSimulated Boolean @default(true)
 
   // Metadata
   retiredAt DateTime @default(now())

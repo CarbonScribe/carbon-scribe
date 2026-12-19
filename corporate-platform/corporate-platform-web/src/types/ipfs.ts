@@ -35,9 +35,15 @@ export interface IpfsBatchUploadRequest {
   metadata?: Record<string, unknown>;
 }
 
+/**
+ * Matches the backend's actual pinBatch response shape (PinningService /
+ * BatchPinResult on corporate-platform-backend: { cid, success, error? }).
+ * The previous `pinned` field name here never matched a real response, so
+ * nothing reading it would have worked (#908).
+ */
 export interface IpfsPinBatchResponseItem {
   cid: string;
-  pinned: boolean;
+  success: boolean;
   error?: string;
 }
 

@@ -10,11 +10,12 @@ import { showToast } from '@/components/ui/Toast';
 import AuthNavigation from '@/components/AuthNavigation';
 import { walletChallengeApi } from '@/lib/api/auth.api';
 import { isWalletInstalled, signChallengeXdr } from '@/lib/stellar/wallet';
+import { safeRedirectPath } from '@/lib/auth/safeRedirectPath';
 
 export default function LoginClient() {
   const router = useRouter();
   const params = useSearchParams();
-  const next = params.get('next') || '/';
+  const next = safeRedirectPath(params.get('next'));
 
   const login = useStore((s) => s.login);
   const loginWithWallet = useStore((s) => s.loginWithWallet);

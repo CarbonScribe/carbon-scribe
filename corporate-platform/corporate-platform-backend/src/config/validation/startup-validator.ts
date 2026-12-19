@@ -299,6 +299,30 @@ export class StartupValidator implements OnModuleInit {
       }
     }
 
+    // === STELLAR EXPLORER (#916) ===
+    // StellarExplorerService falls back to the public explorer for any
+    // STELLAR_NETWORK value other than 'testnet'/'futurenet', so an unexpected
+    // value here never breaks startup — it's only flagged so an operator can
+    // catch a typo before it silently points certificates at the wrong network.
+    const knownExplorerNetworks = ['public', 'mainnet', 'testnet', 'futurenet'];
+    const normalizedNetwork = (stellarConfig.network || '').toLowerCase();
+    if (normalizedNetwork && !knownExplorerNetworks.includes(normalizedNetwork)) {
+      warnings.push(
+        `STELLAR_NETWORK ("${stellarConfig.network}") is not one of ${knownExplorerNetworks.join(', ')} — ` +
+          'StellarExplorerService will fall back to the public explorer',
+      );
+    }
+    const explorerBaseUrlOverride = process.env.STELLAR_EXPLORER_BASE_URL;
+    if (explorerBaseUrlOverride) {
+      try {
+        new URL(explorerBaseUrlOverride);
+      } catch {
+        errors.push(
+          `STELLAR_EXPLORER_BASE_URL ("${explorerBaseUrlOverride}") is not a valid URL`,
+        );
+      }
+    }
+
     // === CONTRACT ADDRESSES ===
     // carbon-asset/retirement-tracker/methodology-library services each
     // fall back to a hardcoded contract address when their env var is

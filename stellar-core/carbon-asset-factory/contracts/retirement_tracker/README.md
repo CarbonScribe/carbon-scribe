@@ -121,9 +121,19 @@ Each `RetirementRecord` stores:
 - ledger timestamp
 - actual transaction hash when supplied
 - contract-scoped event nonce
-- optional reason string for reporting context
+- optional reason string for reporting context (constrained by `MAX_REASON_LEN`)
 
 This schema supports corporate disclosures, anti-double-counting checks, and public retirement proof.
+
+### Reason Field Constraints
+
+`reason` is stored permanently in persistent storage, so all retirement entry points (`retire`, `retire_with_tx_hash`, `batch_retire`, `batch_retire_with_tx_hashes`) enforce the following rules via `retire_internal`:
+
+- **Maximum length:** `MAX_REASON_LEN = 256` bytes (checked before copying bytes from host memory).
+- **Non-empty:** pass `None` when no reason is supplied; `Some("")` and whitespace-only strings are rejected.
+- **Encoding:** must be valid UTF-8 (`soroban_sdk::String` holds uninterpreted bytes on the host).
+- **No control characters:** rejects any Unicode control character (ASCII C0 `U+0000..=U+001F`, `DEL` `U+007F`, and C1 `U+0080..=U+009F`) as well as Unicode line/paragraph separators (`U+2028`, `U+2029`) to protect downstream PDF/CSV exports.
+- **Error handling:** single-token calls return `ContractError::InvalidReason` (`11`); batch calls report `(token_id, RetirementFailureReason::InvalidReason)` per token and emit `RetirementFailedEvent` without writing ledger entries or consuming nonces. Valid reasons are stored unchanged.
 
 ## Event Uniqueness
 

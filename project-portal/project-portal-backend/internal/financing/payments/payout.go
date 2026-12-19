@@ -19,13 +19,10 @@ import (
 	"github.com/google/uuid"
 	"github.com/stellar/go/clients/horizonclient"
 	"github.com/stellar/go/keypair"
-	"github.com/stellar/go/network"
 	"github.com/stellar/go/txnbuild"
 )
 
 const (
-	// defaultPayoutHorizonURL is used when STELLAR_HORIZON_URL is unset.
-	defaultPayoutHorizonURL = "https://horizon-testnet.stellar.org"
 	// PayoutTransactionTimeoutSeconds bounds how long a submitted payout
 	// transaction remains valid before Horizon rejects it as expired.
 	PayoutTransactionTimeoutSeconds = 300
@@ -101,23 +98,35 @@ type PayoutExecutor interface {
 	Execute(ctx context.Context, distributionID string, assetCode string, output *DistributionOutput) error
 }
 
-// NewPayoutExecutorFromEnv returns a RealPayoutExecutor configured from
-// environment variables, or a MockPayoutExecutor if PAYOUT_USE_MOCK is set
-// or the treasury key is missing — mirroring tokenization.NewClientFromEnv's
-// graceful degradation so local/dev environments work without live Stellar
-// credentials.
-func NewPayoutExecutorFromEnv(wallets WalletResolver) PayoutExecutor {
+// NewPayoutExecutorFromEnv uses Stellar endpoints resolved by internal/config.
+func NewPayoutExecutorFromEnv(wallets WalletResolver, networkPassphrase, horizonURL string) (PayoutExecutor, error) {
+	networkPassphrase = strings.TrimSpace(networkPassphrase)
+	horizonURL = strings.TrimSpace(horizonURL)
+	if networkPassphrase == "" {
+		return nil, fmt.Errorf("STELLAR_NETWORK_PASSPHRASE must be set")
+	}
+	if horizonURL == "" {
+		return nil, fmt.Errorf("STELLAR_HORIZON_URL must be set")
+	}
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("PAYOUT_USE_MOCK")), "true") {
-		return &MockPayoutExecutor{wallets: wallets}
+		return &MockPayoutExecutor{wallets: wallets}, nil
 	}
-	executor, err := newRealPayoutExecutorFromEnv(wallets)
+	executor, err := newRealPayoutExecutorFromEnv(wallets, networkPassphrase, horizonURL)
 	if err != nil {
-		return &MockPayoutExecutor{wallets: wallets}
+		return &MockPayoutExecutor{wallets: wallets}, nil
 	}
-	return executor
+	return executor, nil
 }
 
-func newRealPayoutExecutorFromEnv(wallets WalletResolver) (*RealPayoutExecutor, error) {
+func newRealPayoutExecutorFromEnv(wallets WalletResolver, networkPassphrase, horizonURL string) (*RealPayoutExecutor, error) {
+	networkPassphrase = strings.TrimSpace(networkPassphrase)
+	horizonURL = strings.TrimSpace(horizonURL)
+	if networkPassphrase == "" {
+		return nil, fmt.Errorf("STELLAR_NETWORK_PASSPHRASE must be set")
+	}
+	if horizonURL == "" {
+		return nil, fmt.Errorf("STELLAR_HORIZON_URL must be set")
+	}
 	seed := strings.TrimSpace(os.Getenv("PAYOUT_TREASURY_SECRET_KEY"))
 	if seed == "" {
 		seed = strings.TrimSpace(os.Getenv("STELLAR_SECRET_KEY"))
@@ -128,16 +137,6 @@ func newRealPayoutExecutorFromEnv(wallets WalletResolver) (*RealPayoutExecutor, 
 	treasury, err := keypair.ParseFull(seed)
 	if err != nil {
 		return nil, fmt.Errorf("parse treasury key: %w", err)
-	}
-
-	networkPassphrase := strings.TrimSpace(os.Getenv("STELLAR_NETWORK_PASSPHRASE"))
-	if networkPassphrase == "" {
-		networkPassphrase = network.TestNetworkPassphrase
-	}
-
-	horizonURL := strings.TrimSpace(os.Getenv("STELLAR_HORIZON_URL"))
-	if horizonURL == "" {
-		horizonURL = defaultPayoutHorizonURL
 	}
 
 	loadPayoutAssetIssuersFromEnv()

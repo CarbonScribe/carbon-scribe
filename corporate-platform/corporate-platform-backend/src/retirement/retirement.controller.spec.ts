@@ -12,6 +12,7 @@ import { Reflector } from '@nestjs/core';
 import { IpWhitelistGuard } from '../security/guards/ip-whitelist.guard';
 import { SecurityService } from '../security/security.service';
 import { IdempotencyKeyService } from './idempotency/idempotency-key.service';
+import { StellarExplorerService } from '../stellar/explorer/stellar-explorer.service';
 
 describe('RetirementController', () => {
   let controller: RetirementController;
@@ -40,6 +41,7 @@ describe('RetirementController', () => {
   const mockIdempotencyKeyService = {
     processIdempotencyKey: jest.fn(),
   };
+  const mockExplorerService = { txUrl: jest.fn().mockReturnValue(null) };
 
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
@@ -59,6 +61,7 @@ describe('RetirementController', () => {
           provide: IdempotencyKeyService,
           useValue: mockIdempotencyKeyService,
         },
+        { provide: StellarExplorerService, useValue: mockExplorerService },
         Reflector,
         PermissionsGuard,
         IpWhitelistGuard,

@@ -414,6 +414,14 @@ type realContractClient struct {
 // already applies the testnet default outside production) before calling
 // this.
 func NewContractClientFromEnv(isProduction bool, rpcURL, networkPassphrase string) (CarbonAssetContractClient, error) {
+	rpcURL = strings.TrimSpace(rpcURL)
+	networkPassphrase = strings.TrimSpace(networkPassphrase)
+	if rpcURL == "" {
+		return nil, fmt.Errorf("SOROBAN_RPC_URL must be set")
+	}
+	if networkPassphrase == "" {
+		return nil, fmt.Errorf("STELLAR_NETWORK_PASSPHRASE must be set")
+	}
 	if useMock := strings.EqualFold(strings.TrimSpace(os.Getenv(MintingUseMockClientEnvVar)), "true"); useMock {
 		if isProduction {
 			return nil, fmt.Errorf(
