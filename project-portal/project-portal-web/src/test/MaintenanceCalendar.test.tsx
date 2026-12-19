@@ -17,6 +17,8 @@ const defaultHealthState = {
     isAcknowledgingAlert: false,
     isFetchingUptime: false,
     isFetchingMaintenance: false,
+    isFetchingHealthCheckConfig: false,
+    isSavingHealthCheckConfig: false,
   },
   healthErrors: {
     status: null,
@@ -27,6 +29,7 @@ const defaultHealthState = {
     acknowledge: null,
     uptime: null,
     maintenance: null,
+    healthCheckConfig: null,
   },
   fetchMaintenanceSchedule: vi.fn(),
 }
