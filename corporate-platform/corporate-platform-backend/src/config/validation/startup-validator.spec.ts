@@ -331,6 +331,75 @@ describe('StartupValidator', () => {
     });
   });
 
+  // #916
+  describe('Stellar explorer config validation', () => {
+    it('warns (non-fatal) about an unrecognized STELLAR_NETWORK value', async () => {
+      jest.spyOn(configService, 'getStellarConfig').mockReturnValue({
+        network: 'devnet',
+        horizonUrl: 'https://horizon.stellar.org',
+        sorobanRpcUrl: 'https://soroban.stellar.org',
+        simulateTimeout: 30000,
+        sendTimeout: 60000,
+        getTransactionTimeout: 10000,
+        getEventsTimeout: 15000,
+        getLatestLedgerTimeout: 10000,
+      });
+
+      const result = await startupValidator.validateStartup();
+
+      expect(result.valid).toBe(true);
+      expect(result.warnings).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining(
+            'STELLAR_NETWORK ("devnet") is not one of public, mainnet, testnet, futurenet',
+          ),
+        ]),
+      );
+    });
+
+    it('does not warn for a recognized network, including futurenet', async () => {
+      jest.spyOn(configService, 'getStellarConfig').mockReturnValue({
+        network: 'futurenet',
+        horizonUrl: 'https://horizon.stellar.org',
+        sorobanRpcUrl: 'https://soroban.stellar.org',
+        simulateTimeout: 30000,
+        sendTimeout: 60000,
+        getTransactionTimeout: 10000,
+        getEventsTimeout: 15000,
+        getLatestLedgerTimeout: 10000,
+      });
+
+      const result = await startupValidator.validateStartup();
+
+      expect(
+        result.warnings.some((w) => w.includes('STELLAR_NETWORK')),
+      ).toBe(false);
+    });
+
+    it('fails startup when STELLAR_EXPLORER_BASE_URL is not a valid URL', async () => {
+      process.env.STELLAR_EXPLORER_BASE_URL = 'not-a-url';
+
+      const result = await startupValidator.validateStartup();
+
+      expect(result.valid).toBe(false);
+      expect(result.errors).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining(
+            'STELLAR_EXPLORER_BASE_URL ("not-a-url") is not a valid URL',
+          ),
+        ]),
+      );
+    });
+
+    it('passes when STELLAR_EXPLORER_BASE_URL is a valid URL', async () => {
+      process.env.STELLAR_EXPLORER_BASE_URL = 'https://my-explorer.example';
+
+      const result = await startupValidator.validateStartup();
+
+      expect(result.valid).toBe(true);
+    });
+  });
+
   // #647
   describe('Contract address validation', () => {
     it('fails startup in production when a contract ID env var is unset', async () => {
