@@ -221,6 +221,7 @@ export class SorobanReconciliationService {
         now,
         null,
       );
+      await this.propagateToRetirement(call.transactionHash, 'confirmed', now);
 
       const result: ReconciliationResult = {
         callId: call.id,
@@ -247,6 +248,7 @@ export class SorobanReconciliationService {
         null,
         errorMessage,
       );
+      await this.propagateToRetirement(call.transactionHash, 'failed', null);
 
       const result: ReconciliationResult = {
         callId: call.id,
@@ -422,6 +424,47 @@ export class SorobanReconciliationService {
     } catch (error) {
       this.logger.warn(
         `Could not propagate reconciled status to CreditTransfer for tx ${hash}: ${this.errorMessage(error)}`,
+      );
+    }
+  }
+
+  /**
+   * Mirror a reconciled outcome onto any `Retirement` row left `pending` from
+   * the same transaction hash (#915), so a retirement that was `pending` when
+   * submitted (the RPC couldn't confirm it immediately) still ends up
+   * `confirmed`/`failed` without the user re-opening the retirement.
+   *
+   * Best-effort, like {@link propagateToTransfer}: most contract calls have
+   * nothing to do with a retirement at all.
+   */
+  private async propagateToRetirement(
+    transactionHash: string | undefined,
+    chainStatus: 'confirmed' | 'failed',
+    confirmedAt: Date | null,
+  ): Promise<void> {
+    if (!transactionHash) return;
+
+    try {
+      const prisma = this.prisma as any;
+      const updated = await prisma.retirement.updateMany({
+        where: {
+          transactionHash,
+          chainStatus: { notIn: ['confirmed', 'failed'] },
+        },
+        data: {
+          chainStatus,
+          verifiedAt: confirmedAt ?? undefined,
+        },
+      });
+
+      if (updated?.count) {
+        this.logger.log(
+          `Reconciliation propagated ${chainStatus} to ${updated.count} retirement(s) for tx ${transactionHash}`,
+        );
+      }
+    } catch (error) {
+      this.logger.warn(
+        `Could not propagate reconciled status to Retirement for tx ${transactionHash}: ${this.errorMessage(error)}`,
       );
     }
   }
