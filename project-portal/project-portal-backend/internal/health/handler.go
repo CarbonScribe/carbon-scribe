@@ -1,6 +1,7 @@
 package health
 
 import (
+	"errors"
 	"net/http"
 	"time"
 
@@ -34,6 +35,10 @@ func (h *Handler) RegisterRoutes(router *gin.RouterGroup) {
 
 		// Checks
 		health.POST("/checks", h.CreateServiceHealthCheck)
+
+		// Health check configuration (#901)
+		health.GET("/services/:serviceId/config", h.GetHealthCheckConfig)
+		health.PUT("/services/:serviceId/config", h.UpdateHealthCheckConfig)
 
 		// Alerts
 		health.GET("/alerts", h.GetSystemAlerts)
@@ -188,6 +193,61 @@ func (h *Handler) CreateServiceHealthCheck(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusCreated, check)
+}
+
+// GetHealthCheckConfig returns a service's health check configuration
+// @Summary Get a service's health check configuration
+// @Description Get the interval, timeout and retry configuration for a service, creating defaults on first access
+// @Tags health
+// @Produce json
+// @Param serviceId path string true "Service ID"
+// @Success 200 {object} ServiceHealthCheck
+// @Failure 500 {object} ErrorResponse
+// @Router /api/v1/health/services/{serviceId}/config [get]
+func (h *Handler) GetHealthCheckConfig(c *gin.Context) {
+	serviceID := c.Param("serviceId")
+
+	config, err := h.service.GetHealthCheckConfig(c.Request.Context(), serviceID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, config)
+}
+
+// UpdateHealthCheckConfig updates a service's health check configuration
+// @Summary Update a service's health check configuration
+// @Description Validate and persist the interval, timeout and retry configuration for a service
+// @Tags health
+// @Accept json
+// @Produce json
+// @Param serviceId path string true "Service ID"
+// @Param request body UpdateHealthCheckConfigRequest true "Health check configuration"
+// @Success 200 {object} ServiceHealthCheck
+// @Failure 400 {object} ErrorResponse
+// @Failure 500 {object} ErrorResponse
+// @Router /api/v1/health/services/{serviceId}/config [put]
+func (h *Handler) UpdateHealthCheckConfig(c *gin.Context) {
+	serviceID := c.Param("serviceId")
+
+	var req UpdateHealthCheckConfigRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	config, err := h.service.UpdateHealthCheckConfig(c.Request.Context(), serviceID, req)
+	if err != nil {
+		if errors.Is(err, ErrInvalidHealthCheckConfig) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, config)
 }
 
 // ========== System Alerts ==========
