@@ -21,6 +21,8 @@ type Repository interface {
 
 	// Check
 	CreateServiceHealthCheck(ctx context.Context, check *ServiceHealthCheck) error
+	GetServiceHealthCheckByName(ctx context.Context, serviceName string) (*ServiceHealthCheck, error)
+	UpdateServiceHealthCheck(ctx context.Context, check *ServiceHealthCheck) error
 
 	// System Alerts
 	GetSystemAlertByID(ctx context.Context, id string) (*SystemAlert, error)
@@ -102,6 +104,19 @@ func (r *repository) ListServiceHealthChecks(ctx context.Context) ([]ServiceHeal
 
 func (r *repository) CreateServiceHealthCheck(ctx context.Context, check *ServiceHealthCheck) error {
 	return r.db.Create(check).Error
+}
+
+func (r *repository) GetServiceHealthCheckByName(ctx context.Context, serviceName string) (*ServiceHealthCheck, error) {
+	var check ServiceHealthCheck
+	err := r.db.WithContext(ctx).Where("service_name = ?", serviceName).First(&check).Error
+	if err != nil {
+		return nil, err
+	}
+	return &check, nil
+}
+
+func (r *repository) UpdateServiceHealthCheck(ctx context.Context, check *ServiceHealthCheck) error {
+	return r.db.WithContext(ctx).Save(check).Error
 }
 
 // ========== System alerts ==========
