@@ -2,10 +2,12 @@ package health
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 // Handler handles HTTP requests for the health module
@@ -46,6 +48,8 @@ func (h *Handler) RegisterRoutes(router *gin.RouterGroup) {
 
 		// Reports
 		health.GET("/reports/daily", h.GetDailyReport)
+		health.GET("/reports/daily/list", h.ListDailyReports)
+		health.GET("/reports/daily/:id/download", h.DownloadDailyReport)
 
 		// Dependencies
 		health.GET("/dependencies", h.GetDependencies)
@@ -336,6 +340,51 @@ func (h *Handler) GetDailyReport(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, report)
+}
+
+// ListDailyReports returns metadata for the most recent daily reports
+// @Summary List daily health reports
+// @Description Get metadata (date, size, status) for the most recent daily system health snapshots
+// @Tags health
+// @Produce json
+// @Success 200 {array} DailyReportSummary
+// @Failure 500 {object} ErrorResponse
+// @Router /api/v1/health/reports/daily/list [get]
+func (h *Handler) ListDailyReports(c *gin.Context) {
+	reports, err := h.service.ListDailyReports(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, reports)
+}
+
+// DownloadDailyReport streams a single daily report's content as a file
+// @Summary Download a daily health report
+// @Description Download the full content of a daily system health snapshot as a JSON file
+// @Tags health
+// @Produce json
+// @Param id path string true "Report ID"
+// @Success 200 {file} file
+// @Failure 404 {object} ErrorResponse
+// @Failure 500 {object} ErrorResponse
+// @Router /api/v1/health/reports/daily/{id}/download [get]
+func (h *Handler) DownloadDailyReport(c *gin.Context) {
+	id := c.Param("id")
+
+	filename, content, err := h.service.GetDailyReportContent(c.Request.Context(), id)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "daily report not found"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
+	c.Data(http.StatusOK, "application/json", content)
 }
 
 // ========== Dependencies ==========
