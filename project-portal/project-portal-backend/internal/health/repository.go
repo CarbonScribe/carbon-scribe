@@ -31,6 +31,8 @@ type Repository interface {
 
 	// Reports
 	GetLatestSnapshot(ctx context.Context, snapshotType string) (*SystemStatusSnapshot, error)
+	ListSnapshots(ctx context.Context, snapshotType string, limit int) ([]SystemStatusSnapshot, error)
+	GetSnapshotByID(ctx context.Context, id string) (*SystemStatusSnapshot, error)
 
 	// Dependencies
 	ListServiceDependencies(ctx context.Context) ([]ServiceDependency, error)
@@ -169,6 +171,25 @@ func (r *repository) GetLatestSnapshot(ctx context.Context, snapshotType string)
 		Where("snapshot_type = ?", snapshotType).
 		Order("snapshot_time DESC").
 		First(&snapshot).Error
+	if err != nil {
+		return nil, err
+	}
+	return &snapshot, nil
+}
+
+func (r *repository) ListSnapshots(ctx context.Context, snapshotType string, limit int) ([]SystemStatusSnapshot, error) {
+	var snapshots []SystemStatusSnapshot
+	err := r.db.WithContext(ctx).
+		Where("snapshot_type = ?", snapshotType).
+		Order("snapshot_time DESC").
+		Limit(limit).
+		Find(&snapshots).Error
+	return snapshots, err
+}
+
+func (r *repository) GetSnapshotByID(ctx context.Context, id string) (*SystemStatusSnapshot, error) {
+	var snapshot SystemStatusSnapshot
+	err := r.db.WithContext(ctx).Where("id = ?", id).First(&snapshot).Error
 	if err != nil {
 		return nil, err
 	}
