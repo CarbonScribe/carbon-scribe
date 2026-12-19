@@ -55,6 +55,8 @@ export const env = {
   anthropicTimeoutMs: positiveInteger("ANTHROPIC_TIMEOUT_MS", 60000),
 
   agentServiceJwtSecret: process.env.AGENT_SERVICE_JWT_SECRET ?? "",
+  projectPortalOutboundJwtSecret:
+    process.env.PROJECT_PORTAL_OUTBOUND_JWT_SECRET ?? "",
 
   serviceTokenSecrets,
   approvalReviewerServices: (process.env.APPROVAL_REVIEWER_SERVICES ?? "")

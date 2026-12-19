@@ -1,17 +1,16 @@
 package validation
 
 import (
-	"carbon-scribe/project-portal/project-portal-backend/internal/integration/stellar"
 	"carbon-scribe/project-portal/project-portal-backend/internal/project/methodology"
 	"context"
 )
 
 type MethodologyValidator struct {
-	Client stellar.MethodologyClient
+	Client methodology.MethodologyClient
 	// Add cache here if needed
 }
 
-func NewMethodologyValidator(client stellar.MethodologyClient) *MethodologyValidator {
+func NewMethodologyValidator(client methodology.MethodologyClient) *MethodologyValidator {
 	return &MethodologyValidator{Client: client}
 }
 
@@ -26,23 +25,25 @@ func (v *MethodologyValidator) Validate(ctx context.Context, tokenID int, provid
 		result.Reason = "Methodology not found in contract"
 		return
 	}
-	       result.Name = meta.Name
-	       result.Version = meta.Version
-	       result.Registry = meta.Registry
-	       result.IssuingAuthority = meta.IssuingAuthority
-	       // Check recognized authority
-	       if !v.Client.IsValidMethodology(ctx, tokenID) {
-		       result.Reason = "Unrecognized issuing authority"
-		       return
-	       }
-	       // Compare provided metadata if present
-	       if providedMeta != nil {
-		       if meta.Name != providedMeta.Name || meta.Version != providedMeta.Version || meta.Registry != providedMeta.Registry {
-			       result.Reason = "Metadata mismatch"
-			       return
-		       }
-	       }
-	       // (Optional) Add date checks if you add those fields to MethodologyMeta in the future
-	       result.Valid = true
-	       return
+	result.Name = meta.Name
+	result.Version = meta.Version
+	result.Registry = meta.Registry
+	result.IssuingAuthority = meta.IssuingAuthority
+	valid, err := v.Client.IsValidMethodology(ctx, tokenID)
+	if err != nil {
+		result.Reason = "Methodology validation failed"
+		return
+	}
+	if !valid {
+		result.Reason = "Unrecognized issuing authority"
+		return
+	}
+	if providedMeta != nil {
+		if meta.Name != providedMeta.Name || meta.Version != providedMeta.Version || meta.Registry != providedMeta.Registry {
+			result.Reason = "Metadata mismatch"
+			return
+		}
+	}
+	result.Valid = true
+	return
 }
