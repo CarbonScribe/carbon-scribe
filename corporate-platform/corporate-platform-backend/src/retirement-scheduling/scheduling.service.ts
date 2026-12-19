@@ -51,8 +51,8 @@ export class SchedulingService {
     return this.executorService.executeNow(id);
   }
 
-  listExecutions(companyId: string, id: string) {
-    return this.scheduleService.getExecutions(companyId, id);
+  listExecutions(companyId: string, id: string, status?: string) {
+    return this.scheduleService.getExecutions(companyId, id, status);
   }
 
   createBatch(companyId: string, userId: string, dto: BatchRetirementDto) {

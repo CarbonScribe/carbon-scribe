@@ -23,6 +23,7 @@ type Service interface {
 	MintCredits(ctx context.Context, req MintCreditsRequest) (*CarbonCredit, error)
 	GetCreditStatus(ctx context.Context, creditID uuid.UUID) (*CreditStatusResponse, error)
 	CreateForwardSale(ctx context.Context, req CreateForwardSaleRequest) (*ForwardSaleAgreement, error)
+	SignForwardSale(ctx context.Context, agreementID, actorUserID uuid.UUID) (*ForwardSaleAgreement, error)
 	GetPriceQuote(ctx context.Context, methodologyCode, regionCode string, vintageYear int, dataQuality float64) (*PricingQuoteResponse, error)
 	InitiatePayment(ctx context.Context, req InitiatePaymentRequest) (*PaymentTransaction, error)
 	DistributeRevenue(ctx context.Context, req DistributeRevenueRequest) (*RevenueDistribution, error)
@@ -36,16 +37,17 @@ type Service interface {
 }
 
 type service struct {
-	repo           Repository
-	validator      *calculation.Validator
-	calcEngine     *calculation.Engine
-	pricingEngine  *sales.PricingEngine
-	workflow       *tokenization.Workflow
-	processor      payments.Processor
-	distributor    *payments.Distributor
-	payoutExecutor payments.PayoutExecutor
-	methService    methodology.Service
-	capService     methodology.CapEnforcementService
+	repo             Repository
+	validator        *calculation.Validator
+	calcEngine       *calculation.Engine
+	pricingEngine    *sales.PricingEngine
+	workflow         *tokenization.Workflow
+	processor        payments.Processor
+	distributor      *payments.Distributor
+	payoutExecutor   payments.PayoutExecutor
+	methService      methodology.Service
+	capService       methodology.CapEnforcementService
+	sellerAuthorizer SellerAuthorizer
 }
 
 // sorobanRPCURL/sorobanNetworkPassphrase (#794) come from internal/config —
@@ -59,20 +61,22 @@ func NewService(
 	walletResolver payments.WalletResolver,
 	sorobanRPCURL string,
 	sorobanNetworkPassphrase string,
+	sellerAuthorizer SellerAuthorizer,
 ) Service {
 	stellarClient := tokenization.NewClientFromEnv(sorobanRPCURL, sorobanNetworkPassphrase)
 	monitor := tokenization.NewMonitor()
 	return &service{
-		repo:           repo,
-		validator:      calculation.NewValidator(),
-		calcEngine:     calculation.NewEngine(),
-		pricingEngine:  sales.NewPricingEngine(),
-		workflow:       tokenization.NewWorkflow(stellarClient, monitor, methService),
-		processor:      payments.NewMockProcessor(),
-		distributor:    payments.NewDistributor(),
-		payoutExecutor: payments.NewPayoutExecutorFromEnv(walletResolver),
-		methService:    methService,
-		capService:     capService,
+		repo:             repo,
+		validator:        calculation.NewValidator(),
+		calcEngine:       calculation.NewEngine(),
+		pricingEngine:    sales.NewPricingEngine(),
+		workflow:         tokenization.NewWorkflow(stellarClient, monitor, methService),
+		processor:        payments.NewMockProcessor(),
+		distributor:      payments.NewDistributor(),
+		payoutExecutor:   payments.NewPayoutExecutorFromEnv(walletResolver),
+		methService:      methService,
+		capService:       capService,
+		sellerAuthorizer: sellerAuthorizer,
 	}
 }
 
@@ -249,37 +253,103 @@ func (s *service) CreateForwardSale(ctx context.Context, req CreateForwardSaleRe
 	if err != nil {
 		return nil, fmt.Errorf("invalid delivery_date, expected YYYY-MM-DD")
 	}
+	contractHash := strings.TrimSpace(req.ContractHash)
+	if err := validateContractHash(contractHash); err != nil {
+		return nil, err
+	}
 	totalAmount := req.TonsCommitted * req.PricePerTon
-	now := time.Now().UTC()
+	// Agreements are always created pending, unsigned and with no deposit
+	// recorded — signatures and the deposit can only be set afterward via
+	// SignForwardSale and a verified payment (#897).
 	agreement := &ForwardSaleAgreement{
-		ProjectID:            req.ProjectID,
-		BuyerID:              req.BuyerID,
-		VintageYear:          req.VintageYear,
-		TonsCommitted:        req.TonsCommitted,
-		PricePerTon:          req.PricePerTon,
-		Currency:             normalizeCurrency(req.Currency),
-		TotalAmount:          totalAmount,
-		DeliveryDate:         deliveryDate,
-		DepositPercent:       req.DepositPercent,
-		DepositPaid:          req.DepositPaid,
-		DepositTransactionID: req.DepositExternalID,
-		PaymentSchedule:      req.PaymentSchedule,
-		ContractHash:         strings.TrimSpace(req.ContractHash),
-		Status:               ForwardSaleStatusPending,
-	}
-	if req.SignedByBuyer {
-		agreement.SignedByBuyerAt = &now
-	}
-	if req.SignedBySeller {
-		agreement.SignedBySellerAt = &now
-	}
-	if agreement.SignedByBuyerAt != nil && agreement.SignedBySellerAt != nil {
-		agreement.Status = ForwardSaleStatusActive
+		ProjectID:       req.ProjectID,
+		BuyerID:         req.BuyerID,
+		VintageYear:     req.VintageYear,
+		TonsCommitted:   req.TonsCommitted,
+		PricePerTon:     req.PricePerTon,
+		Currency:        normalizeCurrency(req.Currency),
+		TotalAmount:     totalAmount,
+		DeliveryDate:    deliveryDate,
+		DepositPercent:  req.DepositPercent,
+		PaymentSchedule: req.PaymentSchedule,
+		ContractHash:    contractHash,
+		Status:          ForwardSaleStatusPending,
 	}
 	if err := s.repo.CreateForwardSale(ctx, agreement); err != nil {
 		return nil, err
 	}
 	return agreement, nil
+}
+
+// SignForwardSale records a signature for the authenticated caller, as the
+// buyer if they are the agreement's buyer, or as the seller if they hold an
+// owner/manager role on the agreement's project. Anyone else is rejected
+// with ErrNotPartyToAgreement (#897).
+func (s *service) SignForwardSale(ctx context.Context, agreementID, actorUserID uuid.UUID) (*ForwardSaleAgreement, error) {
+	agreement, err := s.repo.GetForwardSale(ctx, agreementID)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	switch agreement.BuyerID {
+	case actorUserID:
+		if agreement.SignedByBuyerAt == nil {
+			agreement.SignedByBuyerAt = &now
+		}
+	default:
+		authorized, err := s.sellerAuthorizer.IsAuthorizedSeller(ctx, agreement.ProjectID.String(), actorUserID.String())
+		if err != nil {
+			return nil, err
+		}
+		if !authorized {
+			return nil, ErrNotPartyToAgreement
+		}
+		if agreement.SignedBySellerAt == nil {
+			agreement.SignedBySellerAt = &now
+		}
+	}
+	s.transitionForwardSaleStatus(agreement)
+	if err := s.repo.UpdateForwardSale(ctx, agreement); err != nil {
+		return nil, err
+	}
+	return agreement, nil
+}
+
+// transitionForwardSaleStatus is the single place an agreement moves from
+// pending to active — both signatures plus a verified deposit, and only
+// from pending, so an already active/completed/cancelled agreement never
+// regresses (#897).
+func (s *service) transitionForwardSaleStatus(agreement *ForwardSaleAgreement) {
+	if agreement.Status != ForwardSaleStatusPending {
+		return
+	}
+	if agreement.SignedByBuyerAt != nil && agreement.SignedBySellerAt != nil && agreement.DepositPaid {
+		agreement.Status = ForwardSaleStatusActive
+	}
+}
+
+// verifyAndMarkForwardSaleDeposit marks a forward sale's deposit paid only
+// once the linked payment is completed and its amount/currency match the
+// agreement's expected deposit (#897).
+func (s *service) verifyAndMarkForwardSaleDeposit(ctx context.Context, payment *PaymentTransaction) error {
+	if payment.ForwardSaleID == nil {
+		return nil
+	}
+	agreement, err := s.repo.GetForwardSale(ctx, *payment.ForwardSaleID)
+	if err != nil {
+		return err
+	}
+	if agreement.DepositPaid || !isCompletedPaymentStatus(payment.Status) {
+		return nil
+	}
+	expectedAmount := agreement.TotalAmount * agreement.DepositPercent / 100
+	if !amountsMatch(payment.Amount, expectedAmount) || !strings.EqualFold(payment.Currency, agreement.Currency) {
+		return fmt.Errorf("payment %s does not match the expected deposit amount/currency for forward sale %s", payment.ExternalID, agreement.ID)
+	}
+	agreement.DepositPaid = true
+	agreement.DepositTransactionID = payment.ExternalID
+	s.transitionForwardSaleStatus(agreement)
+	return s.repo.UpdateForwardSale(ctx, agreement)
 }
 
 func (s *service) GetPriceQuote(ctx context.Context, methodologyCode, regionCode string, vintageYear int, dataQuality float64) (*PricingQuoteResponse, error) {
@@ -334,6 +404,7 @@ func (s *service) InitiatePayment(ctx context.Context, req InitiatePaymentReques
 		ExternalID:      resp.ExternalID,
 		UserID:          req.UserID,
 		ProjectID:       req.ProjectID,
+		ForwardSaleID:   req.ForwardSaleID,
 		Amount:          req.Amount,
 		Currency:        req.Currency,
 		PaymentMethod:   req.PaymentMethod,
@@ -547,5 +618,8 @@ func (s *service) HandlePaymentWebhook(ctx context.Context, req PaymentWebhookRe
 	if strings.TrimSpace(req.Reason) != "" {
 		payment.FailureReason = req.Reason
 	}
-	return s.repo.UpdatePaymentTransaction(ctx, payment)
+	if err := s.repo.UpdatePaymentTransaction(ctx, payment); err != nil {
+		return err
+	}
+	return s.verifyAndMarkForwardSaleDeposit(ctx, payment)
 }
