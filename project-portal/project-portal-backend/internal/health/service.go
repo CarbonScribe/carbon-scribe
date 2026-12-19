@@ -37,6 +37,8 @@ type Service interface {
 
 	// Reports
 	GetDailyReport(ctx context.Context) (*SystemStatusSnapshot, error)
+	ListDailyReports(ctx context.Context) ([]DailyReportSummary, error)
+	GetDailyReportContent(ctx context.Context, id string) (filename string, content []byte, err error)
 
 	// Dependencies
 	GetDependencies(ctx context.Context) ([]ServiceDependency, error)
@@ -316,6 +318,49 @@ func (s *service) AcknowledgeAlert(ctx context.Context, id string, userID string
 
 func (s *service) GetDailyReport(ctx context.Context) (*SystemStatusSnapshot, error) {
 	return s.repo.GetLatestSnapshot(ctx, "daily")
+}
+
+const dailyReportListLimit = 30
+
+// ListDailyReports returns metadata for the most recent daily reports,
+// without their full content (#902).
+func (s *service) ListDailyReports(ctx context.Context) ([]DailyReportSummary, error) {
+	snapshots, err := s.repo.ListSnapshots(ctx, "daily", dailyReportListLimit)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list daily reports: %w", err)
+	}
+
+	reports := make([]DailyReportSummary, 0, len(snapshots))
+	for _, snapshot := range snapshots {
+		content, err := json.Marshal(snapshot)
+		if err != nil {
+			return nil, fmt.Errorf("failed to serialize daily report %s: %w", snapshot.ID, err)
+		}
+		reports = append(reports, DailyReportSummary{
+			ID:        snapshot.ID,
+			Date:      snapshot.SnapshotTime,
+			SizeBytes: len(content),
+			Status:    snapshot.OverallStatus,
+		})
+	}
+	return reports, nil
+}
+
+// GetDailyReportContent returns a downloadable filename and JSON content for
+// a single daily report (#902).
+func (s *service) GetDailyReportContent(ctx context.Context, id string) (string, []byte, error) {
+	snapshot, err := s.repo.GetSnapshotByID(ctx, id)
+	if err != nil {
+		return "", nil, err
+	}
+
+	content, err := json.MarshalIndent(snapshot, "", "  ")
+	if err != nil {
+		return "", nil, fmt.Errorf("failed to serialize daily report: %w", err)
+	}
+
+	filename := fmt.Sprintf("daily-report-%s.json", snapshot.SnapshotTime.Format("2006-01-02"))
+	return filename, content, nil
 }
 
 // ========== Dependencies ==========
