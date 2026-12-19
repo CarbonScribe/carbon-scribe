@@ -26,6 +26,16 @@ pub const MAX_BATCH_SIZE: u32 = 100;
 /// Maximum number of retirement IDs returned by one pagination request.
 pub const MAX_PAGE_LIMIT: u32 = 100;
 
+/// Maximum byte length accepted for the optional `reason` field on a
+/// `RetirementRecord` (issue #816).
+///
+/// Retirement records are stored permanently in persistent storage, so bounding
+/// `reason` caps on-chain storage rent and prevents oversized strings from
+/// breaking downstream PDF/CSV compliance exports. Callers must pass `None`
+/// instead of an empty or whitespace-only string, valid UTF-8 bytes, and no
+/// control characters or Unicode line/paragraph separators.
+pub const MAX_REASON_LEN: u32 = 256;
+
 // ========================================================================
 // Data Structures
 // ========================================================================
@@ -39,7 +49,7 @@ pub struct RetirementRecord {
     pub timestamp: u64,              // Ledger timestamp of retirement
     pub tx_hash: Option<BytesN<32>>, // Actual transaction hash when supplied by the caller
     pub event_nonce: u64,            // Contract-scoped unique event sequence
-    pub reason: Option<String>,      // Optional field for corporate reporting
+    pub reason: Option<String>, // Optional field for corporate reporting (<= MAX_REASON_LEN bytes)
 }
 
 /// Storage keys for the contract
@@ -81,6 +91,7 @@ pub enum RetirementFailureReason {
     AlreadyInitialized = 8,
     BatchTooLarge = 9,
     BatchLengthMismatch = 10,
+    InvalidReason = 11,
 }
 
 impl From<ContractError> for RetirementFailureReason {
@@ -96,6 +107,7 @@ impl From<ContractError> for RetirementFailureReason {
             ContractError::AlreadyInitialized => Self::AlreadyInitialized,
             ContractError::BatchTooLarge => Self::BatchTooLarge,
             ContractError::BatchLengthMismatch => Self::BatchLengthMismatch,
+            ContractError::InvalidReason => Self::InvalidReason,
         }
     }
 }
@@ -205,7 +217,9 @@ impl RetirementTracker {
     /// # Arguments
     /// * `token_id` - The ID of the CarbonAsset token to retire
     /// * `retiring_entity` - The Stellar account address retiring the credit
-    /// * `reason` - Optional reason for retirement (for corporate reporting)
+    /// * `reason` - Optional reason for retirement (for corporate reporting).
+    ///   Must be `None`, or 1..=`MAX_REASON_LEN` bytes of non-blank valid UTF-8
+    ///   with no control characters or Unicode line/paragraph separators.
     ///
     /// # Returns
     /// The RetirementRecord created for this retirement
@@ -214,6 +228,10 @@ impl RetirementTracker {
     /// * `ContractError::InvalidTokenId` - `token_id` is 0, which is never a
     ///   valid minted CarbonAsset token ID (minting there starts at 1).
     ///   Rejected before any storage read or cross-contract call.
+    /// * `ContractError::InvalidReason` - `reason` is empty/whitespace-only,
+    ///   exceeds `MAX_REASON_LEN` bytes, is not valid UTF-8, or contains control
+    ///   characters / Unicode line or paragraph separators. Rejected before any
+    ///   storage read or cross-contract call.
     /// * `ContractError::TokenNotOwned` - Caller does not own the token
     /// * `ContractError::TokenAlreadyRetired` - Token has already been retired
     /// * `ContractError::BurnFailed` - Failed to burn the token
@@ -232,7 +250,8 @@ impl RetirementTracker {
     ///
     /// # Errors
     /// Same error conditions as [`Self::retire`], including
-    /// `ContractError::InvalidTokenId` for `token_id == 0`.
+    /// `ContractError::InvalidTokenId` for `token_id == 0` and
+    /// `ContractError::InvalidReason` for invalid `reason` values.
     pub fn retire_with_tx_hash(
         env: Env,
         token_id: u32,
@@ -262,6 +281,13 @@ impl RetirementTracker {
         if token_id == 0 {
             return Err(ContractError::InvalidTokenId);
         }
+
+        // Validate optional reason before any storage read or cross-contract call
+        // (issue #816): rejects empty/blank strings, > MAX_REASON_LEN bytes,
+        // invalid UTF-8, control characters, and Unicode line/paragraph
+        // separators so oversized or malformed text is never persisted or
+        // forwarded to downstream PDF/CSV exports.
+        Self::validate_reason(reason.as_ref())?;
 
         // Check if token is already retired
         let ledger_key = DataKey::RetirementLedger(token_id);
@@ -349,7 +375,11 @@ impl RetirementTracker {
     /// # Arguments
     /// * `token_ids` - Vector of token IDs to retire
     /// * `retiring_entity` - The Stellar account address retiring the credits
-    /// * `reason` - Optional reason for retirement (applied to all tokens)
+    /// * `reason` - Optional reason for retirement (applied to all tokens).
+    ///   Must be `None`, or 1..=`MAX_REASON_LEN` bytes of non-blank valid UTF-8
+    ///   with no control characters or Unicode line/paragraph separators;
+    ///   invalid reasons are reported per token as
+    ///   `RetirementFailureReason::InvalidReason`.
     ///
     /// # Returns
     /// A `BatchRetireResult` containing the successful `RetirementRecord`s in
@@ -357,9 +387,8 @@ impl RetirementTracker {
     /// pair in `failed` describing exactly which token failed and why. Each
     /// failure also emits a `RetirementFailedEvent`. Processing continues past
     /// individual failures, so one invalid token does not abort the batch —
-    /// including a `token_id` of 0, which reports
-    /// `RetirementFailureReason::InvalidTokenId` in `failed` rather than
-    /// aborting the whole call.
+    /// including a `token_id` of 0 (`RetirementFailureReason::InvalidTokenId`)
+    /// or an invalid `reason` (`RetirementFailureReason::InvalidReason`).
     ///
     /// # Errors
     /// * `ContractError::BatchTooLarge` - `token_ids.len()` exceeds
@@ -412,9 +441,8 @@ impl RetirementTracker {
     /// pair in `failed` describing exactly which token failed and why. Each
     /// failure also emits a `RetirementFailedEvent`. Processing continues past
     /// individual failures, so one invalid token does not abort the batch —
-    /// including a `token_id` of 0, which reports
-    /// `RetirementFailureReason::InvalidTokenId` in `failed` rather than
-    /// aborting the whole call.
+    /// including a `token_id` of 0 (`RetirementFailureReason::InvalidTokenId`)
+    /// or an invalid `reason` (`RetirementFailureReason::InvalidReason`).
     ///
     /// # Errors
     /// * `ContractError::BatchTooLarge` - `token_ids.len()` or
@@ -622,6 +650,41 @@ impl RetirementTracker {
         env.storage().instance().get(&DataKey::CarbonAssetContract)
     }
 
+    /// Validate optional retirement `reason` in O(min(len, MAX_REASON_LEN))
+    /// time and O(1) fixed stack space (zero heap allocation, `no_std`).
+    ///
+    /// Fast-fails in O(1) on `len == 0` or `len > MAX_REASON_LEN` before copying
+    /// any bytes from host memory. Explicitly validates UTF-8 because
+    /// `soroban_sdk::String` stores uninterpreted bytes, rejects blank
+    /// (whitespace-only) strings, and rejects any Unicode control character
+    /// (C0 `U+0000..=U+001F`, `DEL` `U+007F`, C1 `U+0080..=U+009F`) plus
+    /// Unicode line/paragraph separators (`U+2028`, `U+2029`).
+    fn validate_reason(reason: Option<&String>) -> Result<(), ContractError> {
+        let Some(value) = reason else {
+            return Ok(());
+        };
+
+        let len = value.len();
+        if len == 0 || len > MAX_REASON_LEN {
+            return Err(ContractError::InvalidReason);
+        }
+
+        let mut buf = [0u8; MAX_REASON_LEN as usize];
+        let slice = &mut buf[..len as usize];
+        value.copy_into_slice(slice);
+
+        let text = core::str::from_utf8(slice).map_err(|_| ContractError::InvalidReason)?;
+        if text.trim().is_empty()
+            || text
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        {
+            return Err(ContractError::InvalidReason);
+        }
+
+        Ok(())
+    }
+
     fn next_event_nonce(env: &Env) -> Result<u64, ContractError> {
         let current = env
             .storage()
@@ -640,7 +703,7 @@ impl RetirementTracker {
 mod test {
     use super::{
         ContractError, RetirementFailureReason, RetirementTracker, RetirementTrackerClient,
-        MAX_BATCH_SIZE, MAX_PAGE_LIMIT,
+        MAX_BATCH_SIZE, MAX_PAGE_LIMIT, MAX_REASON_LEN,
     };
     use soroban_sdk::testutils::Address as _;
     use soroban_sdk::testutils::Events as _;
@@ -1268,5 +1331,198 @@ mod test {
             (2, RetirementFailureReason::BurnFailed)
         );
         assert!(client.get_retirement_record(&2).is_none());
+    }
+
+    // ====================================================================
+    // Retirement reason validation tests (issue #816)
+    // ====================================================================
+
+    #[test]
+    fn retire_with_max_length_reason_succeeds_and_stores_unchanged() {
+        let (env, client, retiring_entity) = setup();
+        let bytes = [b'a'; MAX_REASON_LEN as usize];
+        let reason = String::from_bytes(&env, &bytes);
+
+        let record = client.retire(&1, &retiring_entity, &Some(reason.clone()));
+        assert_eq!(record.reason, Some(reason.clone()));
+
+        let stored = client.get_retirement_record(&1).unwrap();
+        assert_eq!(stored.reason, Some(reason));
+    }
+
+    #[test]
+    fn retire_with_reason_over_max_length_returns_invalid_reason() {
+        let (env, client, retiring_entity) = setup();
+        let bytes = [b'a'; (MAX_REASON_LEN + 1) as usize];
+        let reason = String::from_bytes(&env, &bytes);
+
+        let result = client.try_retire(&1, &retiring_entity, &Some(reason));
+        assert!(matches!(result, Err(Ok(ContractError::InvalidReason))));
+
+        assert!(!client.is_retired(&1));
+        assert!(client.get_retirement_record(&1).is_none());
+        assert_eq!(client.get_event_nonce(), 0);
+    }
+
+    #[test]
+    fn retire_with_empty_or_blank_reason_returns_invalid_reason() {
+        let (env, client, retiring_entity) = setup();
+        let samples = ["", "   ", "\u{00A0}"];
+
+        for (idx, sample) in samples.iter().enumerate() {
+            let token_id = (idx as u32) + 1;
+            let reason = String::from_str(&env, sample);
+            let result = client.try_retire(&token_id, &retiring_entity, &Some(reason));
+            assert!(
+                matches!(result, Err(Ok(ContractError::InvalidReason))),
+                "expected InvalidReason for blank sample index {}",
+                idx
+            );
+            assert!(!client.is_retired(&token_id));
+        }
+
+        assert_eq!(client.get_event_nonce(), 0);
+    }
+
+    #[test]
+    fn retire_with_control_characters_in_reason_returns_invalid_reason() {
+        let (env, client, retiring_entity) = setup();
+        let samples: [&[u8]; 9] = [
+            b"bad\x00reason",
+            b"bad\nreason",
+            b"bad\rreason",
+            b"bad\treason",
+            b"bad\x1breason",
+            b"bad\x7freason",
+            "bad\u{0085}reason".as_bytes(),
+            "bad\u{2028}reason".as_bytes(),
+            "bad\u{2029}reason".as_bytes(),
+        ];
+
+        for (idx, sample) in samples.iter().enumerate() {
+            let token_id = (idx as u32) + 1;
+            let reason = String::from_bytes(&env, sample);
+            let result = client.try_retire(&token_id, &retiring_entity, &Some(reason));
+            assert!(
+                matches!(result, Err(Ok(ContractError::InvalidReason))),
+                "expected InvalidReason for sample index {}",
+                idx
+            );
+            assert!(!client.is_retired(&token_id));
+        }
+
+        assert_eq!(client.get_event_nonce(), 0);
+    }
+
+    #[test]
+    fn retire_with_invalid_utf8_reason_returns_invalid_reason() {
+        let (env, client, retiring_entity) = setup();
+        let invalid_utf8 = String::from_bytes(&env, &[0xFF, 0xFE]);
+
+        let result = client.try_retire(&1, &retiring_entity, &Some(invalid_utf8));
+        assert!(matches!(result, Err(Ok(ContractError::InvalidReason))));
+        assert!(!client.is_retired(&1));
+        assert_eq!(client.get_event_nonce(), 0);
+    }
+
+    #[test]
+    fn retire_with_valid_utf8_reason_succeeds_and_enforces_byte_limit() {
+        let (env, client, retiring_entity) = setup();
+        let valid = String::from_str(&env, "Compensación CO₂ FY2026");
+
+        let record = client.retire(&1, &retiring_entity, &Some(valid.clone()));
+        assert_eq!(record.reason, Some(valid));
+
+        // 128 × 2-byte UTF-8 'é' = 256 bytes (exact limit, accepted)
+        let max_utf8 = String::from_bytes(&env, "é".repeat(128).as_bytes());
+        assert_eq!(max_utf8.len(), MAX_REASON_LEN);
+        let max_record = client.retire(&2, &retiring_entity, &Some(max_utf8.clone()));
+        assert_eq!(max_record.reason, Some(max_utf8));
+
+        // 129 × 2-byte UTF-8 'é' = 258 bytes (over limit, rejected)
+        let over_utf8 = String::from_bytes(&env, "é".repeat(129).as_bytes());
+        assert!(over_utf8.len() > MAX_REASON_LEN);
+        let result = client.try_retire(&3, &retiring_entity, &Some(over_utf8));
+        assert!(matches!(result, Err(Ok(ContractError::InvalidReason))));
+    }
+
+    #[test]
+    fn retire_with_tx_hash_rejects_invalid_reason() {
+        let (env, client, retiring_entity) = setup();
+        let tx_hash = BytesN::from_array(&env, &[4u8; 32]);
+        let bad = String::from_str(&env, "line1\nline2");
+
+        let result = client.try_retire_with_tx_hash(&1, &retiring_entity, &Some(bad), &tx_hash);
+        assert!(matches!(result, Err(Ok(ContractError::InvalidReason))));
+        assert!(!client.is_retired(&1));
+        assert_eq!(client.get_event_nonce(), 0);
+    }
+
+    #[test]
+    fn batch_retire_reports_invalid_reason_per_token_and_emits_event() {
+        let (env, client, retiring_entity) = setup();
+        let mut token_ids = Vec::new(&env);
+        token_ids.push_back(1);
+        token_ids.push_back(2);
+        let bad = String::from_bytes(&env, &[b'x'; (MAX_REASON_LEN + 1) as usize]);
+
+        let result = client.batch_retire(&token_ids, &retiring_entity, &Some(bad));
+
+        assert!(result.succeeded.is_empty());
+        assert_eq!(result.failed.len(), 2);
+        assert_eq!(
+            result.failed.get(0).unwrap(),
+            (1, RetirementFailureReason::InvalidReason)
+        );
+        assert_eq!(
+            result.failed.get(1).unwrap(),
+            (2, RetirementFailureReason::InvalidReason)
+        );
+
+        let events = failed_batch_events(&env);
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events.get(0).unwrap(),
+            (1, RetirementFailureReason::InvalidReason)
+        );
+        assert_eq!(
+            events.get(1).unwrap(),
+            (2, RetirementFailureReason::InvalidReason)
+        );
+        assert!(!client.is_retired(&1));
+        assert!(!client.is_retired(&2));
+        assert_eq!(client.get_event_nonce(), 0);
+    }
+
+    #[test]
+    fn batch_retire_with_tx_hashes_reports_invalid_reason_per_token() {
+        let (env, client, retiring_entity) = setup();
+        let mut token_ids = Vec::new(&env);
+        token_ids.push_back(1);
+        token_ids.push_back(2);
+        let hash = BytesN::from_array(&env, &[8u8; 32]);
+        let mut tx_hashes = Vec::new(&env);
+        tx_hashes.push_back(hash.clone());
+        tx_hashes.push_back(hash);
+        let empty = String::from_str(&env, "");
+
+        let result = client.batch_retire_with_tx_hashes(
+            &token_ids,
+            &retiring_entity,
+            &Some(empty),
+            &tx_hashes,
+        );
+
+        assert!(result.succeeded.is_empty());
+        assert_eq!(result.failed.len(), 2);
+        assert_eq!(
+            result.failed.get(0).unwrap(),
+            (1, RetirementFailureReason::InvalidReason)
+        );
+        assert_eq!(
+            result.failed.get(1).unwrap(),
+            (2, RetirementFailureReason::InvalidReason)
+        );
+        assert_eq!(client.get_event_nonce(), 0);
     }
 }
