@@ -29,10 +29,12 @@ interface ContractCallRow {
 /** Minimal Prisma stand-in over an array of ContractCall rows. */
 function buildPrisma(rows: ContractCallRow[]) {
   const transfers: any[] = [];
+  const retirements: any[] = [];
 
   return {
     rows,
     transfers,
+    retirements,
     contractCall: {
       findMany: jest.fn(async ({ where, take }: any) => {
         const now = new Date();
@@ -63,6 +65,17 @@ function buildPrisma(rows: ContractCallRow[]) {
             !where.status.notIn.includes(t.status),
         );
         for (const t of matched) Object.assign(t, data);
+        return { count: matched.length };
+      }),
+    },
+    retirement: {
+      updateMany: jest.fn(async ({ where, data }: any) => {
+        const matched = retirements.filter(
+          (r) =>
+            r.transactionHash === where.transactionHash &&
+            !where.chainStatus.notIn.includes(r.chainStatus),
+        );
+        for (const r of matched) Object.assign(r, data);
         return { count: matched.length };
       }),
     },
@@ -298,6 +311,53 @@ describe('SorobanReconciliationService', () => {
     await service.reconcilePending();
 
     expect(prisma.transfers[0].status).toBe('FAILED');
+  });
+
+  // #915
+  it('propagates a late confirmation to a retirement left pending from the same tx', async () => {
+    await build([pendingCall()]);
+    prisma.retirements.push({
+      id: 'ret-1',
+      transactionHash: 'tx_abc',
+      chainStatus: 'pending',
+      verifiedAt: null,
+    });
+    soroban.getTransaction.mockResolvedValue({ status: 'SUCCESS' });
+
+    await service.reconcilePending();
+
+    expect(prisma.retirements[0].chainStatus).toBe('confirmed');
+    expect(prisma.retirements[0].verifiedAt).toBeInstanceOf(Date);
+  });
+
+  it('propagates a late failure to a retirement left pending from the same tx', async () => {
+    await build([pendingCall()]);
+    prisma.retirements.push({
+      id: 'ret-1',
+      transactionHash: 'tx_abc',
+      chainStatus: 'pending',
+      verifiedAt: null,
+    });
+    soroban.getTransaction.mockResolvedValue({ status: 'FAILED' });
+
+    await service.reconcilePending();
+
+    expect(prisma.retirements[0].chainStatus).toBe('failed');
+  });
+
+  it('does not overwrite a retirement that already reached a terminal chain state', async () => {
+    await build([pendingCall()]);
+    prisma.retirements.push({
+      id: 'ret-1',
+      transactionHash: 'tx_abc',
+      chainStatus: 'failed',
+      verifiedAt: null,
+    });
+    soroban.getTransaction.mockResolvedValue({ status: 'SUCCESS' });
+
+    await service.reconcilePending();
+
+    expect(prisma.retirements[0].chainStatus).toBe('failed');
   });
 
   it('reports an empty sweep without touching the RPC', async () => {

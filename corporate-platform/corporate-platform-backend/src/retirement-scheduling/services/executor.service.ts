@@ -10,6 +10,7 @@ import {
   resolveRetryConfig,
   RetryConfig,
 } from './error-classifier';
+import { RetirementChainRecorderService } from '../../retirement/services/retirement-chain-recorder.service';
 
 /** Default execution lease; must exceed the longest expected single run. */
 export const DEFAULT_SCHEDULE_LEASE_MS = 15 * 60 * 1000;
@@ -32,6 +33,7 @@ export class ExecutorService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly scheduleService: ScheduleService,
+    private readonly chainRecorder: RetirementChainRecorderService,
   ) {}
 
   /**
@@ -382,6 +384,10 @@ export class ExecutorService {
   }
 
   private async performRetirement(schedule: any) {
+    // Production refuses a simulated retirement unless explicitly allowed
+    // (#915) — fail before touching any credit's inventory.
+    this.chainRecorder.assertSimulationAllowed();
+
     let remaining = schedule.amount;
     const retirementIds: string[] = [];
     let amountRetired = 0;
@@ -409,14 +415,23 @@ export class ExecutorService {
               amount: retireAmount,
               purpose: schedule.purpose,
               purposeDetails: `Scheduled retirement: ${schedule.name}`,
-              priceAtRetirement: 10,
-              transactionHash: `tx_${Math.random().toString(36).slice(2, 10)}`,
-              transactionUrl: 'https://stellar.expert/explorer/testnet/tx/...',
-              verifiedAt: new Date(),
+              priceAtRetirement: credit.pricePerTon ?? 0,
+              ...this.chainRecorder.initialChainFields(),
             },
           });
         },
       );
+
+      // Outside the transaction — inventory is already committed, so a slow
+      // or failed chain call never blocks the next credit in this run (#915).
+      await this.chainRecorder.recordOutcome({
+        retirementId: retirement.id,
+        companyId: schedule.companyId,
+        userId: schedule.createdBy,
+        creditId: credit.id,
+        amount: retireAmount,
+        purpose: schedule.purpose,
+      });
 
       retirementIds.push(retirement.id);
       amountRetired += retireAmount;

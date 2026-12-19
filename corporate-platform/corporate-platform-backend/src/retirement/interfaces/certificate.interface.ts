@@ -8,4 +8,6 @@ export interface CertificateData {
   transactionHash?: string;
   pdfUrl: string;
   ipfsHash?: string;
+  /** True when this retirement has no real on-chain transaction (#915). */
+  isSimulated?: boolean;
 }

@@ -298,6 +298,28 @@ export class MembersService {
       return existing;
     }
 
+    // Block demoting the last remaining active admin (#914) — enforced here,
+    // not just in the UI, since the UI's own guard is bypassable by calling
+    // this endpoint directly.
+    if (
+      existing.status === 'ACTIVE' &&
+      existing.role?.name?.toUpperCase() === 'ADMIN' &&
+      nextRole.name.toUpperCase() !== 'ADMIN'
+    ) {
+      const remainingAdmins = await this.memberRepo.count({
+        where: {
+          companyId,
+          status: 'ACTIVE',
+          role: { name: existing.role.name },
+        },
+      });
+      if (remainingAdmins <= 1) {
+        throw new ConflictException(
+          'Cannot change the role of the last remaining admin',
+        );
+      }
+    }
+
     const updated = await this.prisma.$transaction(async (tx) => {
       const member = (await (tx as any).teamMember.update({
         where: { id: memberId },

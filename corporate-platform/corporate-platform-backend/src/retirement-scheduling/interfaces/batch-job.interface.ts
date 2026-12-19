@@ -1,4 +1,9 @@
-export type BatchStatus = 'pending' | 'processing' | 'completed' | 'failed';
+export type BatchStatus =
+  | 'pending'
+  | 'processing'
+  | 'completed'
+  | 'partially_failed'
+  | 'failed';
 
 export interface BatchRetirementItem {
   creditId: string;
