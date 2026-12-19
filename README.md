@@ -5,7 +5,6 @@
 ![Soroban Rust](https://img.shields.io/badge/Soroban-Rust-orange)
 ![Next.js 15](https://img.shields.io/badge/Next.js-15-black)
 ![Carbon Real Time Verified](https://img.shields.io/badge/Carbon-Real_Time_Verified-blue)
-///WIP
 CarbonScribe is an end-to-end platform where regenerative agriculture and forestry projects issue carbon credits as Stellar Assets, which corporations can purchase and instantly retire with transparent, on-chain proof. We're building the Internet of Carbon—a digital public utility that transforms ecosystem services into programmable financial assets with real-time environmental telemetry.
 
 ## 🌍 The Carbon Market Problem
