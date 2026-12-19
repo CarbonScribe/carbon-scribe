@@ -1,6 +1,7 @@
 package inventory
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 
@@ -58,15 +59,38 @@ func parsePagination(c *gin.Context) (int, int) {
 	return limit, offset
 }
 
-func getOwnerAddress(c *gin.Context) string {
+func (h *Handler) resolveOwnerAddress(c *gin.Context) (string, bool) {
 	owner := c.Query("owner")
 	if owner == "" {
 		owner = c.GetHeader("X-Stellar-Address")
 	}
 	if owner == "" {
-		owner = "GDEMO00000000000000000000000000000000000000000000000000"
+		if h.service.IsMock() {
+			return "GDEMO00000000000000000000000000000000000000000000000000", true
+		}
+		c.JSON(http.StatusBadRequest, gin.H{"error": "owner query parameter or X-Stellar-Address header is required"})
+		return "", false
 	}
-	return owner
+	return owner, true
+}
+
+func writeInventoryError(c *gin.Context, defaultStatus int, err error) {
+	var rpcErr *RPCError
+	if errors.As(err, &rpcErr) {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	var contractErr *ContractError
+	if errors.As(err, &contractErr) {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	var addrErr *InvalidAddressError
+	if errors.As(err, &addrErr) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(defaultStatus, gin.H{"error": err.Error()})
 }
 
 func (h *Handler) getInventorySummary(c *gin.Context) {
@@ -75,11 +99,14 @@ func (h *Handler) getInventorySummary(c *gin.Context) {
 		return
 	}
 
-	ownerAddress := getOwnerAddress(c)
+	ownerAddress, ok := h.resolveOwnerAddress(c)
+	if !ok {
+		return
+	}
 
 	summary, err := h.service.GetInventorySummary(c.Request.Context(), projectID, ownerAddress)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		writeInventoryError(c, http.StatusInternalServerError, err)
 		return
 	}
 
@@ -92,12 +119,15 @@ func (h *Handler) listCredits(c *gin.Context) {
 		return
 	}
 
-	ownerAddress := getOwnerAddress(c)
+	ownerAddress, ok := h.resolveOwnerAddress(c)
+	if !ok {
+		return
+	}
 	limit, offset := parsePagination(c)
 
 	response, err := h.service.ListCredits(c.Request.Context(), projectID, ownerAddress, limit, offset)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		writeInventoryError(c, http.StatusInternalServerError, err)
 		return
 	}
 
@@ -110,12 +140,15 @@ func (h *Handler) listActiveCredits(c *gin.Context) {
 		return
 	}
 
-	ownerAddress := getOwnerAddress(c)
+	ownerAddress, ok := h.resolveOwnerAddress(c)
+	if !ok {
+		return
+	}
 	limit, offset := parsePagination(c)
 
 	response, err := h.service.ListActiveCredits(c.Request.Context(), projectID, ownerAddress, limit, offset)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		writeInventoryError(c, http.StatusInternalServerError, err)
 		return
 	}
 
@@ -128,12 +161,15 @@ func (h *Handler) listRetiredCredits(c *gin.Context) {
 		return
 	}
 
-	ownerAddress := getOwnerAddress(c)
+	ownerAddress, ok := h.resolveOwnerAddress(c)
+	if !ok {
+		return
+	}
 	limit, offset := parsePagination(c)
 
 	response, err := h.service.ListRetiredCredits(c.Request.Context(), projectID, ownerAddress, limit, offset)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		writeInventoryError(c, http.StatusInternalServerError, err)
 		return
 	}
 
@@ -153,7 +189,7 @@ func (h *Handler) getCreditDetails(c *gin.Context) {
 
 	response, err := h.service.GetCreditDetails(c.Request.Context(), projectID, tokenID)
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+		writeInventoryError(c, http.StatusNotFound, err)
 		return
 	}
 
@@ -168,7 +204,7 @@ func (h *Handler) getCreditMetadata(c *gin.Context) {
 
 	metadata, err := h.service.GetCreditMetadata(c.Request.Context(), tokenID)
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+		writeInventoryError(c, http.StatusNotFound, err)
 		return
 	}
 
@@ -181,12 +217,19 @@ func (h *Handler) syncInventory(c *gin.Context) {
 		return
 	}
 
-	ownerAddress := getOwnerAddress(c)
-
-	if err := h.service.SyncProjectInventory(c.Request.Context(), projectID, ownerAddress); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	ownerAddress, ok := h.resolveOwnerAddress(c)
+	if !ok {
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"status": "synced", "project_id": projectID})
+	if err := h.service.SyncProjectInventory(c.Request.Context(), projectID, ownerAddress); err != nil {
+		writeInventoryError(c, http.StatusInternalServerError, err)
+		return
+	}
+
+	resp := gin.H{"status": "synced", "project_id": projectID}
+	if h.service.IsMock() {
+		resp["is_mock"] = true
+	}
+	c.JSON(http.StatusOK, resp)
 }

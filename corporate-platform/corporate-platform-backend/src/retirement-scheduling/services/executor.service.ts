@@ -3,6 +3,13 @@ import { randomUUID } from 'crypto';
 import { hostname } from 'os';
 import { PrismaService } from '../../shared/database/prisma.service';
 import { ScheduleService } from './schedule.service';
+import {
+  classifyExecutionError,
+  computeRetryDelay,
+  ExecutionErrorCategory,
+  resolveRetryConfig,
+  RetryConfig,
+} from './error-classifier';
 
 /** Default execution lease; must exceed the longest expected single run. */
 export const DEFAULT_SCHEDULE_LEASE_MS = 15 * 60 * 1000;
@@ -14,6 +21,7 @@ const unlocked = (now: Date) => ({
 @Injectable()
 export class ExecutorService {
   private readonly logger = new Logger(ExecutorService.name);
+  private readonly retryConfig: RetryConfig = resolveRetryConfig();
 
   /** Identifies this process in `lockedBy` for operability/debugging. */
   readonly instanceId = `${hostname()}:${process.pid}:${randomUUID().slice(0, 8)}`;
@@ -52,7 +60,7 @@ export class ExecutorService {
     const retriable = (await prisma.scheduleExecution.findMany({
       where: {
         status: 'failed',
-        retryCount: { lt: 3 },
+        retryCount: { lt: this.retryConfig.maxAttempts },
         nextRetryDate: { lte: now },
         ...unlocked(now),
       },
@@ -141,7 +149,7 @@ export class ExecutorService {
       where: {
         id: executionId,
         status: 'failed',
-        retryCount: { lt: 3 },
+        retryCount: { lt: this.retryConfig.maxAttempts },
         nextRetryDate: { lte: now },
         ...unlocked(now),
       },
@@ -164,7 +172,7 @@ export class ExecutorService {
     scheduleId: string,
     isManual: boolean,
     existingExecutionId?: string,
-  ) {
+  ): Promise<any> {
     const prisma = this.prisma as any;
 
     const schedule = (await prisma.retirementSchedule.findUnique({
@@ -195,70 +203,56 @@ export class ExecutorService {
     try {
       const result = await this.performRetirement(schedule);
 
-      const completedStatus =
-        result.amountRetired === 0
-          ? 'failed'
-          : result.remainingAmount > 0
-            ? 'partial'
-            : 'success';
+      if (result.amountRetired === 0 && result.remainingAmount > 0) {
+        return this.handleFailure(
+          schedule,
+          execution,
+          `Insufficient balance. Remaining amount: ${result.remainingAmount}`,
+          'permanent',
+          isManual,
+        );
+      }
 
-      const executionStatus =
-        completedStatus === 'success'
-          ? 'completed'
-          : completedStatus === 'partial'
-            ? 'completed'
-            : 'failed';
+      const completedStatus =
+        result.remainingAmount > 0 ? 'partial' : 'success';
 
       const now = new Date();
+      const nextRunDate = this.scheduleService.calculateNextRunDate(
+        schedule.nextRunDate,
+        schedule.frequency,
+        schedule.interval,
+      );
+
       const executionUpdate = prisma.scheduleExecution.update({
         where: { id: execution.id },
         data: {
-          status: executionStatus,
+          status: 'completed',
           amountRetired: result.amountRetired,
           retirementIds: result.retirementIds,
           errorMessage:
             result.remainingAmount > 0
               ? `Insufficient balance. Remaining amount: ${result.remainingAmount}`
               : null,
-          retryCount:
-            executionStatus === 'failed' ? { increment: 1 } : undefined,
-          nextRetryDate:
-            executionStatus === 'failed'
-              ? new Date(Date.now() + 60 * 60 * 1000)
-              : null,
+          errorCategory: null,
+          nextRetryDate: null,
           lockedUntil: null,
           lockedBy: null,
         } as any,
       });
 
-      const scheduleUpdate =
-        executionStatus === 'failed'
-          ? prisma.retirementSchedule.update({
-              where: { id: schedule.id },
-              data: {
-                lastRunDate: now,
-                lastRunStatus: completedStatus,
-                lockedUntil: null,
-                lockedBy: null,
-              } as any,
-            })
-          : prisma.retirementSchedule.update({
-              where: { id: schedule.id },
-              data: {
-                lastRunDate: now,
-                lastRunStatus: completedStatus,
-                runCount: { increment: 1 },
-                nextRunDate: this.scheduleService.calculateNextRunDate(
-                  schedule.nextRunDate,
-                  schedule.frequency,
-                  schedule.interval,
-                ),
-                isActive:
-                  schedule.frequency === 'one-time' ? false : schedule.isActive,
-                lockedUntil: null,
-                lockedBy: null,
-              } as any,
-            });
+      const scheduleUpdate = prisma.retirementSchedule.update({
+        where: { id: schedule.id },
+        data: {
+          lastRunDate: now,
+          lastRunStatus: completedStatus,
+          runCount: { increment: 1 },
+          nextRunDate,
+          isActive:
+            schedule.frequency === 'one-time' ? false : schedule.isActive,
+          lockedUntil: null,
+          lockedBy: null,
+        } as any,
+      });
 
       // The execution record, the nextRunDate advance and the lease release
       // commit together, so a run is never recorded without its schedule
@@ -290,41 +284,101 @@ export class ExecutorService {
       };
     } catch (error) {
       const err = error as Error;
+      const category = classifyExecutionError(error);
       this.logger.error(
-        `Execution failed for schedule ${scheduleId}: ${err.message}`,
+        `Execution failed for schedule ${scheduleId} [${category}]: ${err.message}`,
       );
 
-      await prisma.$transaction([
-        prisma.scheduleExecution.update({
-          where: { id: execution.id },
-          data: {
-            status: 'failed',
-            errorMessage: err.message,
-            retryCount: { increment: 1 },
-            nextRetryDate: new Date(Date.now() + 60 * 60 * 1000),
-            lockedUntil: null,
-            lockedBy: null,
-          } as any,
-        }),
-        prisma.retirementSchedule.update({
-          where: { id: schedule.id },
-          data: {
-            lastRunDate: new Date(),
-            lastRunStatus: 'failed',
-            lockedUntil: null,
-            lockedBy: null,
-          } as any,
-        }),
-      ]);
-
-      return {
-        scheduleId,
-        executionId: execution.id,
-        status: 'failed',
+      return this.handleFailure(
+        schedule,
+        execution,
+        err.message,
+        category,
         isManual,
-        error: err.message,
-      };
+      );
     }
+  }
+
+  private async handleFailure(
+    schedule: any,
+    execution: any,
+    message: string,
+    category: ExecutionErrorCategory,
+    isManual: boolean,
+  ): Promise<any> {
+    const prisma = this.prisma as any;
+    const attempt = (execution.retryCount ?? 0) + 1;
+    const isPermanent = category === 'permanent';
+    const canRetry = !isPermanent && attempt < this.retryConfig.maxAttempts;
+    const isDead = !canRetry;
+
+    const nextRetryDate = canRetry
+      ? new Date(Date.now() + computeRetryDelay(attempt, this.retryConfig))
+      : null;
+
+    const now = new Date();
+    const pausedReason = isDead
+      ? isPermanent
+        ? `Paused due to permanent execution error: ${message}`
+        : `Paused after ${this.retryConfig.maxAttempts} failed attempts: ${message}`
+      : null;
+
+    const executionUpdate = prisma.scheduleExecution.update({
+      where: { id: execution.id },
+      data: {
+        status: canRetry ? 'failed' : 'dead',
+        errorMessage: message,
+        errorCategory: category,
+        retryCount: { increment: 1 },
+        nextRetryDate,
+        lockedUntil: null,
+        lockedBy: null,
+      } as any,
+    });
+
+    const scheduleUpdate = prisma.retirementSchedule.update({
+      where: { id: schedule.id },
+      data: {
+        lastRunDate: now,
+        lastRunStatus: 'failed',
+        lockedUntil: null,
+        lockedBy: null,
+        ...(isDead ? { isActive: false, pausedReason } : {}),
+      } as any,
+    });
+
+    await prisma.$transaction([executionUpdate, scheduleUpdate]);
+
+    if (isDead) {
+      this.sendFailureNotification({
+        type: 'retirement-schedule-paused',
+        channel: ['email', 'in-app'],
+        companyId: schedule.companyId,
+        createdBy: schedule.createdBy,
+        scheduleId: schedule.id,
+        executionId: execution.id,
+        scheduleName: schedule.name,
+        errorCategory: category,
+        retryCount: attempt,
+        pausedReason,
+        message,
+      });
+    }
+
+    return {
+      scheduleId: schedule.id,
+      executionId: execution.id,
+      status: canRetry ? 'failed' : 'dead',
+      isManual,
+      error: message,
+      errorCategory: category,
+      retryCount: attempt,
+      nextRetryDate,
+    };
+  }
+
+  private sendFailureNotification(payload: Record<string, any>) {
+    this.logger.log(JSON.stringify(payload));
   }
 
   private async performRetirement(schedule: any) {

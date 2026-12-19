@@ -39,6 +39,12 @@ type MintedToken struct {
 	// "Public Global Stellar Network ; September 2015" — so it's clear
 	// later which ledger TxHash belongs to.
 	Network string `json:"network"`
+	// BoundaryID and BoundaryVersion identify the registered project geometry
+	// used for this mint. CanonicalBoundary preserves the exact bytes hashed
+	// into the on-chain GeoHash so it can be independently recomputed.
+	BoundaryID        *uuid.UUID `json:"boundary_id,omitempty" gorm:"type:uuid"`
+	BoundaryVersion   *int       `json:"boundary_version,omitempty"`
+	CanonicalBoundary []byte     `json:"canonical_boundary,omitempty" gorm:"type:bytea"`
 	// OwnerAddress is the Stellar account the token was minted to — the
 	// project's own registered wallet, never the minting authority's own
 	// key (#793).

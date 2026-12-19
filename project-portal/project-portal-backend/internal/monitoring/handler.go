@@ -5,6 +5,8 @@ import (
 	"strconv"
 	"time"
 
+	"carbon-scribe/project-portal/project-portal-backend/pkg/security"
+
 	"github.com/gin-gonic/gin"
 )
 
@@ -25,7 +27,16 @@ func NewHandler(svc *Service) *Handler {
 func (h *Handler) RegisterRoutes(rg *gin.RouterGroup) {
 	rg.POST("/satellite", h.ingestSatellite)
 	rg.GET("/:projectID", h.listReadings)
-	rg.GET("/ndvi/tile/:z/:x/:y", h.getNDVITile)
+
+	ndviTiles := rg.Group("/ndvi/tile")
+	ndviTiles.Use(security.SecurityHeadersOverride(security.SecurityHeadersOverrideConfig{
+		CrossOriginResourcePolicy: "cross-origin",
+		ContentSecurityPolicy:     "default-src 'none'; img-src 'self'; frame-ancestors 'none'",
+	}))
+	{
+		ndviTiles.GET("/:z/:x/:y", h.getNDVITile)
+	}
+
 	rg.GET("/ndvi/timeseries/animation/:z/:x/:y", h.getNDVITimeSeriesAnimation)
 }
 

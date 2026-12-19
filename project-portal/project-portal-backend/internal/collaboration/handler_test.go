@@ -377,12 +377,12 @@ func TestCollaborationHandler_RemoveMember_Permissions(t *testing.T) {
 		{
 			name:       "contributor cannot remove member",
 			userToken:  bearerTokenForUser(t, tokenManager, "contributor-user"),
-			wantStatus: http.StatusInternalServerError, // Service returns error for unauthorized
+			wantStatus: http.StatusForbidden, // RequireProjectMember rejects below manager (#899)
 		},
 		{
 			name:       "viewer cannot remove member",
 			userToken:  bearerTokenForUser(t, tokenManager, "viewer-user"),
-			wantStatus: http.StatusInternalServerError, // Service returns error for unauthorized
+			wantStatus: http.StatusForbidden, // RequireProjectMember rejects below manager (#899)
 		},
 	}
 

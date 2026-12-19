@@ -2,6 +2,7 @@ package minting
 
 import (
 	"context"
+	"database/sql"
 	"testing"
 	"time"
 
@@ -9,6 +10,8 @@ import (
 	"github.com/stellar/go/keypair"
 	"github.com/stretchr/testify/assert"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+
+	"carbon-scribe/project-portal/project-portal-backend/internal/geospatial"
 )
 
 // fakeContractClient is an explicit test double injected directly via
@@ -22,6 +25,15 @@ type fakeContractClient struct {
 
 func (f *fakeContractClient) Mint(ctx context.Context, owner string, metadata CarbonAssetMetadata) (int, string, error) {
 	return f.tokenID, f.txHash, f.err
+}
+
+type fakeBoundaryRepository struct {
+	boundary *geospatial.ProjectGeometry
+	err      error
+}
+
+func (f *fakeBoundaryRepository) GetProjectGeometry(context.Context, uuid.UUID) (*geospatial.ProjectGeometry, error) {
+	return f.boundary, f.err
 }
 
 func clearMintingEnv(t *testing.T) {
@@ -80,18 +92,30 @@ func TestMockMinting(t *testing.T) {
 
 func TestNewServicePanicsOnNilClient(t *testing.T) {
 	assert.Panics(t, func() {
-		NewService(nil, nil, nil, "Test Passphrase")
+		NewService(nil, nil, nil, "Test Passphrase", &fakeBoundaryRepository{})
 	})
 }
 
 func TestNewServiceAcceptsExplicitClientInjection(t *testing.T) {
 	client := &fakeContractClient{tokenID: 7, txHash: "REAL_TX_HASH"}
-	svc := NewService(nil, client, nil, "Test Passphrase")
+	svc := NewService(nil, client, nil, "Test Passphrase", &fakeBoundaryRepository{})
 	assert.NotNil(t, svc)
 
 	impl, ok := svc.(*service)
 	assert.True(t, ok)
 	assert.Same(t, CarbonAssetContractClient(client), impl.contractClient)
+}
+
+func TestLoadCanonicalBoundaryFailsWhenProjectHasNoBoundary(t *testing.T) {
+	projectID := uuid.New()
+	svc := NewService(nil, &fakeContractClient{}, nil, "test-network", &fakeBoundaryRepository{err: sql.ErrNoRows})
+
+	boundary, canonical, hash, err := svc.(*service).loadCanonicalBoundary(context.Background(), projectID)
+
+	assert.ErrorContains(t, err, "has no registered boundary")
+	assert.Nil(t, boundary)
+	assert.Nil(t, canonical)
+	assert.Zero(t, hash)
 }
 
 func TestNewContractClientFromEnv_NoKeyConfigured_NeverImplicitlyMocks(t *testing.T) {

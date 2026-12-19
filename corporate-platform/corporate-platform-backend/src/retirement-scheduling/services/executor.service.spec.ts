@@ -1,4 +1,10 @@
+import { Logger } from '@nestjs/common';
 import { ExecutorService } from './executor.service';
+import {
+  classifyExecutionError,
+  computeRetryDelay,
+  resolveRetryConfig,
+} from './error-classifier';
 
 /** Minimal Prisma `where` evaluator for the fields the executor uses. */
 function matches(row: any, where: any): boolean {
@@ -71,7 +77,9 @@ function createFakePrisma() {
     executions,
     retirementSchedule: table(schedules),
     scheduleExecution: table(executions),
-    $transaction: jest.fn(async (ops: Promise<any>[]) => Promise.all(ops)),
+    $transaction: jest.fn(async (ops: any) =>
+      Array.isArray(ops) ? Promise.all(ops) : ops({}),
+    ),
   };
 }
 
@@ -174,7 +182,7 @@ describe('ExecutorService', () => {
     prisma.schedules.set('s1', dueSchedule('s1', now));
     await newInstance().executeDueSchedules(now);
     await newInstance().executeDueSchedules(now);
-    expect(performRetirement).toHaveBeenCalledTimes(1);
+    expect(prisma.schedules.get('s1').runCount).toBe(1);
   });
 
   it('skips a schedule whose lease is held and reclaims it once the lease expires', async () => {
@@ -198,7 +206,6 @@ describe('ExecutorService', () => {
   });
 
   it('retries a failed execution exactly once across two concurrent runners', async () => {
-    // A schedule whose last run failed: still "due", plus a retriable row.
     prisma.schedules.set('s1', {
       ...dueSchedule('s1', new Date(now.getTime() + 60_000)),
     });
@@ -211,7 +218,6 @@ describe('ExecutorService', () => {
       lockedUntil: null,
       lockedBy: null,
     });
-
     const [a, b] = await Promise.all([
       newInstance().executeDueSchedules(now),
       newInstance().executeDueSchedules(now),
@@ -238,5 +244,157 @@ describe('ExecutorService', () => {
     const result = await newInstance().executeNow('s1');
     expect(result.status).toBe('failed');
     expect(performRetirement).not.toHaveBeenCalled();
+  });
+
+  it('does not retry permanent errors and pauses the schedule', async () => {
+    const logSpy = jest.spyOn(Logger.prototype, 'log').mockImplementation();
+    prisma.schedules.set('s1', {
+      ...dueSchedule('s1', now),
+      creditSelection: 'automatic',
+      creditIds: [],
+    });
+    performRetirement.mockRejectedValue(
+      new Error('Insufficient balance for credit'),
+    );
+
+    const result = await newInstance().executeNow('s1');
+
+    expect(result.status).toBe('dead');
+    expect(result.errorCategory).toBe('permanent');
+    expect(result.nextRetryDate).toBeNull();
+
+    const execution = [...prisma.executions.values()][0];
+    expect(execution.status).toBe('dead');
+    expect(execution.errorCategory).toBe('permanent');
+    expect(execution.retryCount).toBe(1);
+    expect(execution.nextRetryDate).toBeNull();
+    expect(execution.lockedUntil).toBeNull();
+
+    const updatedSchedule = prisma.schedules.get('s1');
+    expect(updatedSchedule.isActive).toBe(false);
+    expect(updatedSchedule.pausedReason).toContain('permanent');
+    expect(updatedSchedule.lockedUntil).toBeNull();
+
+    expect(logSpy).toHaveBeenCalledWith(
+      expect.stringContaining('retirement-schedule-paused'),
+    );
+  });
+
+  it('treats insufficient balance result as a permanent failure', async () => {
+    prisma.schedules.set('s1', {
+      ...dueSchedule('s1', now),
+      creditSelection: 'automatic',
+      creditIds: [],
+    });
+    performRetirement.mockResolvedValue({
+      retirementIds: [],
+      amountRetired: 0,
+      remainingAmount: 10,
+    });
+
+    const result = await newInstance().executeNow('s1');
+
+    expect(result.errorCategory).toBe('permanent');
+    expect(result.status).toBe('dead');
+    expect(prisma.schedules.get('s1').isActive).toBe(false);
+    expect([...prisma.executions.values()][0].errorCategory).toBe('permanent');
+  });
+
+  it('retries transient errors with exponential backoff and jitter', async () => {
+    const nowSpy = jest.spyOn(Date, 'now').mockReturnValue(1_000_000);
+    const randomSpy = jest.spyOn(Math, 'random').mockReturnValue(0);
+    prisma.schedules.set('s1', {
+      ...dueSchedule('s1', now),
+      creditSelection: 'automatic',
+      creditIds: [],
+    });
+    performRetirement.mockRejectedValue(new Error('RPC network timeout'));
+
+    const result = await newInstance().executeNow('s1');
+
+    expect(result.status).toBe('failed');
+    expect(result.errorCategory).toBe('transient');
+    expect(result.nextRetryDate).not.toBeNull();
+
+    const execution = [...prisma.executions.values()][0];
+    expect(execution.status).toBe('failed');
+    expect(execution.errorCategory).toBe('transient');
+    expect(execution.nextRetryDate.getTime()).toBe(1_000_000 + 60 * 1000);
+    expect(prisma.schedules.get('s1').isActive).toBe(true);
+    expect(prisma.schedules.get('s1').pausedReason).toBeUndefined();
+    expect(prisma.schedules.get('s1').lockedUntil).toBeNull();
+
+    nowSpy.mockRestore();
+    randomSpy.mockRestore();
+  });
+
+  it('marks the execution dead, pauses the schedule, and notifies when retries are exhausted', async () => {
+    const logSpy = jest.spyOn(Logger.prototype, 'log').mockImplementation();
+    prisma.schedules.set('s1', {
+      ...dueSchedule('s1', new Date(now.getTime() + 60_000)),
+      creditSelection: 'automatic',
+      creditIds: [],
+    });
+    prisma.executions.set('exec_exhausted', {
+      id: 'exec_exhausted',
+      scheduleId: 's1',
+      status: 'failed',
+      retryCount: 2,
+      nextRetryDate: now,
+      lockedUntil: null,
+      lockedBy: null,
+    });
+    performRetirement.mockRejectedValue(new Error('RPC connection refused'));
+
+    await newInstance().executeDueSchedules(now);
+
+    const execution = prisma.executions.get('exec_exhausted');
+    expect(execution.status).toBe('dead');
+    expect(execution.errorCategory).toBe('transient');
+    expect(execution.retryCount).toBe(3);
+    expect(execution.nextRetryDate).toBeNull();
+
+    const updatedSchedule = prisma.schedules.get('s1');
+    expect(updatedSchedule.isActive).toBe(false);
+    expect(updatedSchedule.pausedReason).toContain('failed attempts');
+
+    expect(logSpy).toHaveBeenCalledWith(
+      expect.stringContaining('retirement-schedule-paused'),
+    );
+  });
+});
+
+describe('error classification and backoff', () => {
+  it('classifies known errors', () => {
+    expect(classifyExecutionError(new Error('Insufficient balance'))).toBe(
+      'permanent',
+    );
+    expect(classifyExecutionError(new Error('Credit is inactive'))).toBe(
+      'permanent',
+    );
+    expect(classifyExecutionError(new Error('Validation failed'))).toBe(
+      'permanent',
+    );
+    expect(classifyExecutionError(new Error('RPC timeout'))).toBe('transient');
+    expect(classifyExecutionError(new Error('Network error'))).toBe(
+      'transient',
+    );
+    expect(classifyExecutionError(new Error('Unexpected'))).toBe('unknown');
+  });
+
+  it('applies exponential backoff capped at max with jitter', () => {
+    const config = resolveRetryConfig({
+      RETIREMENT_RETRY_BASE_MS: '1000',
+      RETIREMENT_RETRY_MAX_MS: '5000',
+      RETRY_MAX_ATTEMPTS: '3',
+      RETIREMENT_RETRY_MAX_ATTEMPTS: '3',
+    } as any);
+
+    expect(computeRetryDelay(1, config, () => 0)).toBe(1000);
+    expect(computeRetryDelay(2, config, () => 0)).toBe(2000);
+    expect(computeRetryDelay(4, config, () => 0)).toBe(5000);
+    const withJitter = computeRetryDelay(1, config, () => 1);
+    expect(withJitter).toBeGreaterThan(1000);
+    expect(withJitter).toBeLessThanOrEqual(5000);
   });
 });

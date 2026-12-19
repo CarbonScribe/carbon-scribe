@@ -26,6 +26,9 @@ export const HEALTH_CONSTANTS = {
 
   /** Default P99 latency (fallback when metrics unavailable) */
   DEFAULT_P99_LATENCY: '142ms',
+
+  /** Service ID used for the global (non-per-service) health check configuration (#901) */
+  GLOBAL_HEALTH_CHECK_SERVICE_ID: 'carbon-scribe-project-portal',
 } as const;
 
 export type UptimePeriod = typeof HEALTH_CONSTANTS.PERIODS[number];

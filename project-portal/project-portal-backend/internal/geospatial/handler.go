@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"strconv"
 
+	"carbon-scribe/project-portal/project-portal-backend/pkg/security"
+
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 )
@@ -26,7 +28,16 @@ func (h *Handler) RegisterRoutes(rg *gin.RouterGroup) {
 		g.GET("/projects/within", h.GetProjectsWithin)
 		g.POST("/analysis/intersect", h.AnalyzeIntersection)
 		g.GET("/maps/static", h.GetStaticMap)
-		g.GET("/maps/tile/:z/:x/:y", h.GetMapTile)
+
+		mapTiles := g.Group("/maps/tile")
+		mapTiles.Use(security.SecurityHeadersOverride(security.SecurityHeadersOverrideConfig{
+			CrossOriginResourcePolicy: "cross-origin",
+			ContentSecurityPolicy:     "default-src 'none'; img-src 'self'; frame-ancestors 'none'",
+		}))
+		{
+			mapTiles.GET("/:z/:x/:y", h.GetMapTile)
+		}
+
 		g.POST("/geofences", h.CreateGeofence)
 		g.GET("/geofences/project/:id", h.CheckProjectGeofences)
 		g.GET("/boundaries/:level", h.GetBoundaries)

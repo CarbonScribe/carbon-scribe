@@ -115,6 +115,72 @@ func (r *Repository) CreateSession(session *UserSession) error {
 	return r.db.Create(session).Error
 }
 
+// RevokeSessionOnRefreshTokenReuse revokes a session if the supplied JTI hash was consumed.
+func (r *Repository) RevokeSessionOnRefreshTokenReuse(sessionID, jtiHash string) (reused bool, err error) {
+	err = r.db.Transaction(func(tx *gorm.DB) error {
+		var used UsedRefreshToken
+		if err := tx.First(&used, "jti_hash = ? AND session_id = ?", jtiHash, sessionID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+
+		reused = true
+		return tx.Model(&UserSession{}).Where("id = ?", sessionID).Update("is_revoked", true).Error
+	})
+	return reused, err
+}
+
+// RotateRefreshToken atomically consumes the active JTI hash and installs its replacement.
+// It returns reused=true and revokes the session when a previously consumed JTI is replayed.
+func (r *Repository) RotateRefreshToken(sessionID, oldJTIHash, newJTIHash string, expiresAt time.Time) (rotated, reused bool, err error) {
+	err = r.db.Transaction(func(tx *gorm.DB) error {
+		var session UserSession
+		if err := tx.First(&session, "id = ?", sessionID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+
+		if session.RefreshTokenID == oldJTIHash && !session.IsRevoked && session.ExpiresAt.After(time.Now()) {
+			result := tx.Model(&UserSession{}).
+				Where("id = ? AND refresh_token_id = ? AND is_revoked = false AND expires_at > ?", sessionID, oldJTIHash, time.Now()).
+				Updates(map[string]interface{}{
+					"refresh_token_id": newJTIHash,
+					"expires_at":       expiresAt,
+				})
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected == 1 {
+				if err := tx.Create(&UsedRefreshToken{
+					JTIHash:   oldJTIHash,
+					SessionID: sessionID,
+					UsedAt:    time.Now(),
+				}).Error; err != nil {
+					return err
+				}
+				rotated = true
+				return nil
+			}
+		}
+
+		var used UsedRefreshToken
+		if err := tx.First(&used, "jti_hash = ? AND session_id = ?", oldJTIHash, sessionID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+
+		reused = true
+		return tx.Model(&UserSession{}).Where("id = ?", sessionID).Update("is_revoked", true).Error
+	})
+	return rotated, reused, err
+}
+
 // GetSessionByAccessTokenID retrieves a session by access token ID
 func (r *Repository) GetSessionByAccessTokenID(tokenID string) (*UserSession, error) {
 	var session UserSession
