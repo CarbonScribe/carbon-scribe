@@ -9,8 +9,11 @@ import {
     fetchDependenciesApi,
     fetchUptimeApi,
     fetchMaintenanceScheduleApi,
+    fetchHealthCheckConfigApi,
+    updateHealthCheckConfigApi,
 } from './health.api';
 import { AxiosError } from 'axios';
+import { showSuccessToast, showErrorToast } from '@/lib/utils/toast';
 
 const initialState = {
     detailedStatus: null,
@@ -20,6 +23,7 @@ const initialState = {
     dependencies: [],
     uptimeStats: null,
     maintenanceEvents: [],
+    healthCheckConfig: null,
     healthLoading: {
         isFetchingStatus: false,
         isFetchingServices: false,
@@ -29,6 +33,8 @@ const initialState = {
         isAcknowledgingAlert: false,
         isFetchingUptime: false,
         isFetchingMaintenance: false,
+        isFetchingHealthCheckConfig: false,
+        isSavingHealthCheckConfig: false,
     },
     healthErrors: {
         status: null,
@@ -39,6 +45,7 @@ const initialState = {
         acknowledge: null,
         uptime: null,
         maintenance: null,
+        healthCheckConfig: null,
     },
 };
 
@@ -213,6 +220,49 @@ export const createHealthSlice: StateCreator<HealthSlice> = (set, get) => ({
                 healthLoading: { ...state.healthLoading, isFetchingMaintenance: false },
                 healthErrors: { ...state.healthErrors, maintenance: getErrorMessage(error) },
             }));
+        }
+    },
+
+    fetchHealthCheckConfig: async (serviceId: string) => {
+        set((state) => ({
+            healthLoading: { ...state.healthLoading, isFetchingHealthCheckConfig: true },
+            healthErrors: { ...state.healthErrors, healthCheckConfig: null },
+        }));
+        try {
+            const config = await fetchHealthCheckConfigApi(serviceId);
+            set((state) => ({
+                healthCheckConfig: config,
+                healthLoading: { ...state.healthLoading, isFetchingHealthCheckConfig: false },
+            }));
+        } catch (error) {
+            set((state) => ({
+                healthLoading: { ...state.healthLoading, isFetchingHealthCheckConfig: false },
+                healthErrors: { ...state.healthErrors, healthCheckConfig: getErrorMessage(error) },
+            }));
+        }
+    },
+
+    updateHealthCheckConfig: async (serviceId, update) => {
+        set((state) => ({
+            healthLoading: { ...state.healthLoading, isSavingHealthCheckConfig: true },
+            healthErrors: { ...state.healthErrors, healthCheckConfig: null },
+        }));
+        try {
+            const config = await updateHealthCheckConfigApi(serviceId, update);
+            set((state) => ({
+                healthCheckConfig: config,
+                healthLoading: { ...state.healthLoading, isSavingHealthCheckConfig: false },
+            }));
+            showSuccessToast('Configuration saved');
+            return true;
+        } catch (error) {
+            const errorMessage = getErrorMessage(error);
+            set((state) => ({
+                healthLoading: { ...state.healthLoading, isSavingHealthCheckConfig: false },
+                healthErrors: { ...state.healthErrors, healthCheckConfig: errorMessage },
+            }));
+            showErrorToast('Failed to save configuration', { description: errorMessage });
+            return false;
         }
     },
 
