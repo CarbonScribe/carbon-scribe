@@ -9,6 +9,7 @@ import {
     MaintenanceEvent,
     HealthCheckConfig,
     HealthCheckConfigUpdate,
+    DailyReport,
 } from './health.types';
 
 interface HealthCheckConfigDto {
@@ -103,4 +104,34 @@ export const updateHealthCheckConfigApi = async (
         retries: config.retries,
     });
     return mapHealthCheckConfig(response.data);
+};
+
+interface DailyReportDto {
+    id: string;
+    date: string;
+    size_bytes: number;
+    status: string;
+}
+
+/**
+ * List the most recent daily health reports (#902).
+ */
+export const fetchDailyReportsApi = async (): Promise<DailyReport[]> => {
+    const response = await apiClient.get<DailyReportDto[]>('/health/reports/daily/list');
+    return response.data.map((dto) => ({
+        id: dto.id,
+        date: dto.date,
+        sizeBytes: dto.size_bytes,
+        status: dto.status,
+    }));
+};
+
+/**
+ * Download a single daily report as an authenticated blob (#902).
+ */
+export const downloadDailyReportApi = async (id: string): Promise<Blob> => {
+    const response = await apiClient.get(`/health/reports/daily/${id}/download`, {
+        responseType: 'blob',
+    });
+    return response.data;
 };
