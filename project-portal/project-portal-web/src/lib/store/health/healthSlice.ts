@@ -11,6 +11,8 @@ import {
     fetchMaintenanceScheduleApi,
     fetchHealthCheckConfigApi,
     updateHealthCheckConfigApi,
+    fetchDailyReportsApi,
+    downloadDailyReportApi,
 } from './health.api';
 import { AxiosError } from 'axios';
 import { showSuccessToast, showErrorToast } from '@/lib/utils/toast';
@@ -24,6 +26,7 @@ const initialState = {
     uptimeStats: null,
     maintenanceEvents: [],
     healthCheckConfig: null,
+    dailyReports: [],
     healthLoading: {
         isFetchingStatus: false,
         isFetchingServices: false,
@@ -35,6 +38,8 @@ const initialState = {
         isFetchingMaintenance: false,
         isFetchingHealthCheckConfig: false,
         isSavingHealthCheckConfig: false,
+        isFetchingDailyReports: false,
+        isDownloadingDailyReport: false,
     },
     healthErrors: {
         status: null,
@@ -46,6 +51,7 @@ const initialState = {
         uptime: null,
         maintenance: null,
         healthCheckConfig: null,
+        dailyReports: null,
     },
 };
 
@@ -262,6 +268,52 @@ export const createHealthSlice: StateCreator<HealthSlice> = (set, get) => ({
                 healthErrors: { ...state.healthErrors, healthCheckConfig: errorMessage },
             }));
             showErrorToast('Failed to save configuration', { description: errorMessage });
+            return false;
+        }
+    },
+
+    fetchDailyReports: async () => {
+        set((state) => ({
+            healthLoading: { ...state.healthLoading, isFetchingDailyReports: true },
+            healthErrors: { ...state.healthErrors, dailyReports: null },
+        }));
+        try {
+            const reports = await fetchDailyReportsApi();
+            set((state) => ({
+                dailyReports: reports,
+                healthLoading: { ...state.healthLoading, isFetchingDailyReports: false },
+            }));
+        } catch (error) {
+            set((state) => ({
+                healthLoading: { ...state.healthLoading, isFetchingDailyReports: false },
+                healthErrors: { ...state.healthErrors, dailyReports: getErrorMessage(error) },
+            }));
+        }
+    },
+
+    downloadDailyReport: async (id: string, filename: string) => {
+        set((state) => ({
+            healthLoading: { ...state.healthLoading, isDownloadingDailyReport: true },
+        }));
+        try {
+            const blob = await downloadDailyReportApi(id);
+            const url = window.URL.createObjectURL(blob);
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = filename;
+            document.body.appendChild(link);
+            link.click();
+            window.URL.revokeObjectURL(url);
+            document.body.removeChild(link);
+            set((state) => ({
+                healthLoading: { ...state.healthLoading, isDownloadingDailyReport: false },
+            }));
+            return true;
+        } catch (error) {
+            set((state) => ({
+                healthLoading: { ...state.healthLoading, isDownloadingDailyReport: false },
+            }));
+            showErrorToast('Failed to download report', { description: getErrorMessage(error) });
             return false;
         }
     },
