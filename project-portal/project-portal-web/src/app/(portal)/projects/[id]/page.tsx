@@ -21,6 +21,8 @@ import { useState } from 'react';
 import { useStore } from '@/lib/store/store';
 import DeleteProjectDialog from '@/components/projects/DeleteProjectDialog';
 import CreateProjectModal from '@/components/projects/CreateProjectModal';
+import ProjectFinancingTab from '@/components/projects/ProjectFinancingTab';
+import ProjectDocumentsTab from '@/components/projects/ProjectDocumentsTab';
 import { showSuccessToast, showErrorToast } from '@/lib/utils/toast';
 import TeamMembersList from '@/components/collaboration/TeamMembersList';
 import PendingInvitationsList from '@/components/collaboration/PendingInvitationsList';
@@ -389,20 +391,10 @@ export default function ProjectDetailPage() {
             </div>
           )}
 
-          {activeTab === 'documents' && (
-            <div className="text-center py-12">
-              <Edit className="w-12 h-12 text-gray-300 mx-auto mb-3" />
-              <h3 className="text-lg font-bold text-gray-900 mb-2">Project Documents</h3>
-              <p className="text-gray-600">No documents uploaded yet. Upload project documents to get started.</p>
-            </div>
-          )}
+          {activeTab === 'documents' && <ProjectDocumentsTab projectId={project.id} />}
 
           {activeTab === 'financing' && (
-            <div className="text-center py-12">
-              <Coins className="w-12 h-12 text-gray-300 mx-auto mb-3" />
-              <h3 className="text-lg font-bold text-gray-900 mb-2">Financing Overview</h3>
-              <p className="text-gray-600">Financing details and carbon credit tokenization info will appear here.</p>
-            </div>
+            <ProjectFinancingTab projectId={project.id} canManage={canManageProject} />
           )}
 
           {activeTab === 'team' && (
