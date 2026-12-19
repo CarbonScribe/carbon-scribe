@@ -140,7 +140,7 @@ export default function RetirementPage() {
           />
 
           {/* Scheduled Retirement Manager */}
-          <RetirementSchedulingManager />
+          <RetirementSchedulingManager availableBalance={portfolioSummary?.availableBalance} />
 
           {/* Batch Retirement Manager */}
           <BatchRetirementManager />
