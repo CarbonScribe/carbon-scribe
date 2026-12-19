@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stellar/go/keypair"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
 	"carbon-scribe/project-portal/project-portal-backend/internal/geospatial"
@@ -170,8 +171,29 @@ func TestNewContractClientFromEnv_ValidKey_ReturnsRealClient(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NotNil(t, client)
 	assert.False(t, isMockContractClient(client))
-	_, ok := client.(*realContractClient)
+	realClient, ok := client.(*realContractClient)
 	assert.True(t, ok)
+	assert.Equal(t, "https://rpc.example.com", realClient.rpcURL)
+	assert.Equal(t, "Test Passphrase", realClient.networkPassphrase)
+}
+
+func TestNewContractClientFromEnv_ProductionRequiresResolvedNetworkConfig(t *testing.T) {
+	clearMintingEnv(t)
+	kp, err := keypair.Random()
+	require.NoError(t, err)
+	t.Setenv("CARBON_ASSET_AUTHORITY_SECRET_KEY", kp.Seed())
+
+	for _, tt := range []struct {
+		name, rpcURL, networkPassphrase, want string
+	}{
+		{name: "missing RPC URL", networkPassphrase: "pass", want: "SOROBAN_RPC_URL"},
+		{name: "missing passphrase", rpcURL: "https://rpc.example.com", want: "STELLAR_NETWORK_PASSPHRASE"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := NewContractClientFromEnv(true, tt.rpcURL, tt.networkPassphrase)
+			require.ErrorContains(t, err, tt.want)
+		})
+	}
 }
 
 // #695: the Soroban RPC client must propagate trace context on its

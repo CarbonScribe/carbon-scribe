@@ -397,3 +397,35 @@ func TestMockPayoutExecutorSimulatesMissingTrustline(t *testing.T) {
 	assert.Equal(t, BeneficiaryPayoutFailed, output.Beneficiaries[0].Status)
 	assert.Equal(t, ErrTrustlineMissing.Error(), output.Beneficiaries[0].FailureReason)
 }
+
+func TestNewPayoutExecutorFromEnv_ConfigUsed(t *testing.T) {
+	kp, err := keypair.Random()
+	require.NoError(t, err)
+	t.Setenv("PAYOUT_TREASURY_SECRET_KEY", kp.Seed())
+	t.Setenv("STELLAR_SECRET_KEY", "")
+	t.Setenv("PAYOUT_USE_MOCK", "false")
+
+	executor, err := NewPayoutExecutorFromEnv(nil, "Configured Passphrase", "https://horizon.example.com")
+	require.NoError(t, err)
+	realExecutor, ok := executor.(*RealPayoutExecutor)
+	require.True(t, ok)
+	assert.Equal(t, "Configured Passphrase", realExecutor.networkPassphrase)
+	horizon, ok := realExecutor.horizon.(*horizonclient.Client)
+	require.True(t, ok)
+	assert.Equal(t, "https://horizon.example.com", horizon.HorizonURL)
+}
+
+func TestNewPayoutExecutorFromEnv_ProductionRequiresResolvedNetworkConfig(t *testing.T) {
+	t.Setenv("PAYOUT_USE_MOCK", "false")
+	for _, tt := range []struct {
+		name, networkPassphrase, horizonURL, want string
+	}{
+		{name: "missing passphrase", horizonURL: "https://horizon.example.com", want: "STELLAR_NETWORK_PASSPHRASE"},
+		{name: "missing Horizon URL", networkPassphrase: "pass", want: "STELLAR_HORIZON_URL"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := NewPayoutExecutorFromEnv(nil, tt.networkPassphrase, tt.horizonURL)
+			require.ErrorContains(t, err, tt.want)
+		})
+	}
+}

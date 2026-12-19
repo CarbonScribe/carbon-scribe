@@ -15,11 +15,6 @@ import (
 )
 
 const (
-	// defaultHorizonURL is the default Horizon endpoint for Stellar testnet,
-	// used to check account balances/trustlines and build ChangeTrust
-	// transactions.
-	defaultHorizonURL = "https://horizon-testnet.stellar.org"
-
 	// TrustlineTransactionTimeoutSeconds is the timeout in seconds for
 	// unsigned ChangeTrust/SetTrustLineFlags transactions.
 	TrustlineTransactionTimeoutSeconds = 300

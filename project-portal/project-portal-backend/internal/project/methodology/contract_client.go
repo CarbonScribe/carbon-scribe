@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -14,7 +15,6 @@ import (
 
 	rpcclient "github.com/stellar/go/clients/rpcclient"
 	"github.com/stellar/go/keypair"
-	"github.com/stellar/go/network"
 	protocol "github.com/stellar/go/protocols/rpc"
 	"github.com/stellar/go/strkey"
 	"github.com/stellar/go/txnbuild"
@@ -22,7 +22,6 @@ import (
 )
 
 const (
-	defaultSorobanRPCURL = "https://soroban-testnet.stellar.org:443"
 
 	// DefaultMethodologyMockStartToken is the default starting token ID for mock methodology minting.
 	DefaultMethodologyMockStartToken = 1000
@@ -44,34 +43,64 @@ type MethodologyContractClient interface {
 	ContractID() string
 }
 
+type MethodologyClient interface {
+	MethodologyContractClient
+	GetMethodologyMeta(ctx context.Context, tokenID int) (*MethodologyMeta, error)
+	GetSupplyCapConfiguration(ctx context.Context, tokenID int) (*CapConfigEnvelope, error)
+}
+
+type MethodologyMetadata struct {
+	IPFSCID          string
+	IssuingAuthority string
+	Registry         string
+}
+
 type realContractClient struct {
 	contractID        string
 	rpcURL            string
 	networkPassphrase string
 	authority         *keypair.Full
+	sourceAddress     string
 	rpc               *rpcclient.Client
 	httpClient        *http.Client
+	ipfsGateway       string
 	pollInterval      time.Duration
 	pollAttempts      int
 }
 
 type mockContractClient struct {
-	contractID string
-	mu         sync.Mutex
-	nextToken  int
-	minted     map[int]MethodologyMeta
+	contractID       string
+	mu               sync.Mutex
+	nextToken        int
+	minted           map[int]MethodologyMeta
+	defaultMaxSupply int64
 }
 
-func NewContractClientFromEnv() MethodologyContractClient {
+func NewContractClientFromEnv(rpcURL, networkPassphrase string) (MethodologyClient, error) {
+	rpcURL = strings.TrimSpace(rpcURL)
+	networkPassphrase = strings.TrimSpace(networkPassphrase)
+	if rpcURL == "" {
+		return nil, fmt.Errorf("SOROBAN_RPC_URL must be set")
+	}
+	if networkPassphrase == "" {
+		return nil, fmt.Errorf("STELLAR_NETWORK_PASSPHRASE must be set")
+	}
+
 	contractID := strings.TrimSpace(os.Getenv("METHODOLOGY_LIBRARY_CONTRACT_ID"))
 	if contractID == "" {
 		contractID = DefaultMethodologyContractID
 	}
 
-	if client, err := newRealContractClientFromEnv(contractID); err == nil {
-		return client
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("METHODOLOGY_USE_MOCK")), "true") {
+		return newMockContractClient(contractID), nil
 	}
+	if client, err := newRealContractClientFromEnv(contractID, rpcURL, networkPassphrase); err == nil {
+		return client, nil
+	}
+	return newMockContractClient(contractID), nil
+}
 
+func newMockContractClient(contractID string) *mockContractClient {
 	startToken := DefaultMethodologyMockStartToken
 	if raw := os.Getenv("METHODOLOGY_MOCK_START_TOKEN"); raw != "" {
 		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
@@ -79,14 +108,21 @@ func NewContractClientFromEnv() MethodologyContractClient {
 		}
 	}
 
+	maxSupply := int64(1_000_000)
+	if raw := strings.TrimSpace(os.Getenv("METHODOLOGY_DEFAULT_MAX_SUPPLY")); raw != "" {
+		if parsed, err := strconv.ParseInt(raw, 10, 64); err == nil && parsed > 0 {
+			maxSupply = parsed
+		}
+	}
 	return &mockContractClient{
-		contractID: contractID,
-		nextToken:  startToken,
-		minted:     make(map[int]MethodologyMeta),
+		contractID:       contractID,
+		nextToken:        startToken,
+		minted:           make(map[int]MethodologyMeta),
+		defaultMaxSupply: maxSupply,
 	}
 }
 
-func newRealContractClientFromEnv(contractID string) (*realContractClient, error) {
+func newRealContractClientFromEnv(contractID, rpcURL, networkPassphrase string) (*realContractClient, error) {
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("METHODOLOGY_USE_MOCK")), "true") {
 		return nil, fmt.Errorf("mock methodology client explicitly enabled")
 	}
@@ -104,14 +140,17 @@ func newRealContractClientFromEnv(contractID string) (*realContractClient, error
 		return nil, fmt.Errorf("parse methodology authority secret key: %w", err)
 	}
 
-	rpcURL := strings.TrimSpace(os.Getenv("STELLAR_RPC_URL"))
-	if rpcURL == "" {
-		rpcURL = defaultSorobanRPCURL
+	sourceAddress := strings.TrimSpace(os.Getenv("METHODOLOGY_QUERY_ADDRESS"))
+	if sourceAddress == "" {
+		sourceAddress = authority.Address()
 	}
 
-	networkPassphrase := strings.TrimSpace(os.Getenv("STELLAR_NETWORK_PASSPHRASE"))
-	if networkPassphrase == "" {
-		networkPassphrase = network.TestNetworkPassphrase
+	ipfsGateway := strings.TrimSpace(os.Getenv("IPFS_GATEWAY_URL"))
+	if ipfsGateway == "" {
+		ipfsGateway = "https://ipfs.io/ipfs/"
+	}
+	if !strings.HasSuffix(ipfsGateway, "/") {
+		ipfsGateway += "/"
 	}
 
 	return &realContractClient{
@@ -119,8 +158,10 @@ func newRealContractClientFromEnv(contractID string) (*realContractClient, error
 		rpcURL:            rpcURL,
 		networkPassphrase: networkPassphrase,
 		authority:         authority,
+		sourceAddress:     sourceAddress,
 		rpc:               rpcclient.NewClient(rpcURL, http.DefaultClient),
-		httpClient:        http.DefaultClient,
+		httpClient:        &http.Client{Timeout: 8 * time.Second},
+		ipfsGateway:       ipfsGateway,
 		pollInterval:      DefaultPollInterval,
 		pollAttempts:      DefaultPollAttempts,
 	}, nil
@@ -189,6 +230,111 @@ func (c *realContractClient) IsValidMethodology(ctx context.Context, tokenID int
 	return returnVal.MustB(), nil
 }
 
+func (c *realContractClient) GetMethodologyMeta(ctx context.Context, tokenID int) (*MethodologyMeta, error) {
+	meta, raw, err := c.getMethodologyMetadata(ctx, tokenID)
+	if err != nil {
+		return nil, err
+	}
+	return &MethodologyMeta{
+		Name:             readString(raw, "name"),
+		Version:          readString(raw, "version"),
+		Registry:         meta.Registry,
+		RegistryLink:     readString(raw, "registry_link"),
+		IssuingAuthority: meta.IssuingAuthority,
+		IPFSCID:          meta.IPFSCID,
+	}, nil
+}
+
+func (c *realContractClient) GetSupplyCapConfiguration(ctx context.Context, tokenID int) (*CapConfigEnvelope, error) {
+	if tokenID <= 0 {
+		return nil, fmt.Errorf("invalid methodology token id")
+	}
+	meta, raw, err := c.getMethodologyMetadata(ctx, tokenID)
+	if err != nil {
+		return nil, err
+	}
+
+	cfg := &CapConfigEnvelope{
+		MethodologyTokenID: tokenID,
+		RawConfiguration:   raw,
+		SourceType:         CapSourceContract,
+		SourceReference:    c.contractID,
+	}
+	if maxSupply, capPerProject, capPerVintage, ok := extractCaps(raw); ok {
+		cfg.MaxSupply = maxSupply
+		cfg.CapPerProject = capPerProject
+		cfg.CapPerVintage = capPerVintage
+		return cfg, nil
+	}
+	if strings.TrimSpace(meta.IPFSCID) == "" {
+		return nil, fmt.Errorf("methodology token %d has no cap data on contract metadata or ipfs_cid", tokenID)
+	}
+
+	ipfsCfg, err := c.loadCapFromIPFS(ctx, meta.IPFSCID)
+	if err != nil {
+		return nil, err
+	}
+	cfg.MaxSupply = ipfsCfg.MaxSupply
+	cfg.CapPerProject = ipfsCfg.CapPerProject
+	cfg.CapPerVintage = ipfsCfg.CapPerVintage
+	cfg.RawConfiguration = ipfsCfg.RawConfiguration
+	cfg.SourceReference = c.ipfsGateway + meta.IPFSCID
+	return cfg, nil
+}
+
+func (c *realContractClient) getMethodologyMetadata(ctx context.Context, tokenID int) (MethodologyMetadata, map[string]any, error) {
+	result, _, err := c.simulateContractCall(ctx, "get_methodology", []xdr.ScVal{u32Val(uint32(tokenID))}, false)
+	if err != nil {
+		return MethodologyMetadata{}, nil, err
+	}
+	if result.ReturnValueXDR == nil {
+		return MethodologyMetadata{}, nil, fmt.Errorf("get_methodology returned no value")
+	}
+	var returnVal xdr.ScVal
+	if err := xdr.SafeUnmarshalBase64(*result.ReturnValueXDR, &returnVal); err != nil {
+		return MethodologyMetadata{}, nil, fmt.Errorf("decode get_methodology result: %w", err)
+	}
+	raw, ok := scValToAny(returnVal).(map[string]any)
+	if !ok {
+		return MethodologyMetadata{}, nil, fmt.Errorf("unexpected get_methodology return type")
+	}
+	return MethodologyMetadata{
+		IPFSCID:          readString(raw, "ipfs_cid"),
+		IssuingAuthority: readString(raw, "issuing_authority"),
+		Registry:         readString(raw, "registry"),
+	}, raw, nil
+}
+
+func (c *realContractClient) loadCapFromIPFS(ctx context.Context, cid string) (*CapConfigEnvelope, error) {
+	endpoint := c.ipfsGateway + strings.TrimSpace(cid)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("fetch cap config from ipfs: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= http.StatusBadRequest {
+		return nil, fmt.Errorf("ipfs gateway returned %d for %s", resp.StatusCode, endpoint)
+	}
+	var payload map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return nil, fmt.Errorf("decode cap config from ipfs: %w", err)
+	}
+	maxSupply, capPerProject, capPerVintage, ok := extractCaps(payload)
+	if !ok {
+		return nil, fmt.Errorf("no supply cap keys found in ipfs payload")
+	}
+	return &CapConfigEnvelope{
+		MaxSupply:        maxSupply,
+		CapPerProject:    capPerProject,
+		CapPerVintage:    capPerVintage,
+		RawConfiguration: payload,
+	}, nil
+}
+
 func (c *realContractClient) submitContractTransaction(ctx context.Context, functionName string, args []xdr.ScVal, requireAuth bool) (protocol.GetTransactionResponse, error) {
 	account, err := c.rpc.LoadAccount(ctx, c.authority.Address())
 	if err != nil {
@@ -253,7 +399,11 @@ func (c *realContractClient) submitContractTransaction(ctx context.Context, func
 }
 
 func (c *realContractClient) simulateContractCall(ctx context.Context, functionName string, args []xdr.ScVal, requireAuth bool) (protocol.SimulateHostFunctionResult, protocol.SimulateTransactionResponse, error) {
-	account, err := c.rpc.LoadAccount(ctx, c.authority.Address())
+	sourceAddress := c.authority.Address()
+	if !requireAuth && c.sourceAddress != "" {
+		sourceAddress = c.sourceAddress
+	}
+	account, err := c.rpc.LoadAccount(ctx, sourceAddress)
 	if err != nil {
 		return protocol.SimulateHostFunctionResult{}, protocol.SimulateTransactionResponse{}, fmt.Errorf("load methodology authority account: %w", err)
 	}
@@ -262,6 +412,7 @@ func (c *realContractClient) simulateContractCall(ctx context.Context, functionN
 	if err != nil {
 		return protocol.SimulateHostFunctionResult{}, protocol.SimulateTransactionResponse{}, err
 	}
+	op.SourceAccount = sourceAddress
 
 	tx, err := txnbuild.NewTransaction(txnbuild.TransactionParams{
 		SourceAccount:        account,
@@ -453,6 +604,112 @@ func extractMintTokenIDFromEvents(events []xdr.ContractEvent) (int, error) {
 	return 0, fmt.Errorf("mint event token id not found in transaction events")
 }
 
+func readString(values map[string]any, key string) string {
+	value, ok := values[key]
+	if !ok {
+		return ""
+	}
+	str, _ := value.(string)
+	return strings.TrimSpace(str)
+}
+
+func extractCaps(payload map[string]any) (int64, *int64, *int64, bool) {
+	maxSupply, ok := findInt64(payload, "max_supply", "maxSupply", "supply_cap", "supplyCap", "maximum_supply")
+	if !ok || maxSupply <= 0 {
+		return 0, nil, nil, false
+	}
+	capPerProject, hasProjectCap := findInt64(payload, "cap_per_project", "capPerProject", "project_cap", "projectCap")
+	capPerVintage, hasVintageCap := findInt64(payload, "cap_per_vintage", "capPerVintage", "vintage_cap", "vintageCap")
+
+	var projectPtr *int64
+	if hasProjectCap && capPerProject > 0 {
+		projectPtr = &capPerProject
+	}
+	var vintagePtr *int64
+	if hasVintageCap && capPerVintage > 0 {
+		vintagePtr = &capPerVintage
+	}
+	return maxSupply, projectPtr, vintagePtr, true
+}
+
+func findInt64(payload map[string]any, keys ...string) (int64, bool) {
+	for _, key := range keys {
+		if value, ok := payload[key]; ok {
+			if parsed, ok := parseInt64(value); ok {
+				return parsed, true
+			}
+		}
+	}
+	for _, value := range payload {
+		nested, ok := value.(map[string]any)
+		if !ok {
+			continue
+		}
+		if parsed, ok := findInt64(nested, keys...); ok {
+			return parsed, true
+		}
+	}
+	return 0, false
+}
+
+func parseInt64(value any) (int64, bool) {
+	switch v := value.(type) {
+	case int:
+		return int64(v), true
+	case int32:
+		return int64(v), true
+	case int64:
+		return v, true
+	case float64:
+		return int64(v), true
+	case json.Number:
+		parsed, err := v.Int64()
+		return parsed, err == nil
+	case string:
+		parsed, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		return parsed, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func scValToAny(value xdr.ScVal) any {
+	switch value.Type {
+	case xdr.ScValTypeScvVoid:
+		return nil
+	case xdr.ScValTypeScvBool:
+		return value.MustB()
+	case xdr.ScValTypeScvU32:
+		return int64(value.MustU32())
+	case xdr.ScValTypeScvI32:
+		return int64(value.MustI32())
+	case xdr.ScValTypeScvU64:
+		return int64(value.MustU64())
+	case xdr.ScValTypeScvI64:
+		return value.MustI64()
+	case xdr.ScValTypeScvString:
+		return string(value.MustStr())
+	case xdr.ScValTypeScvSymbol:
+		return string(value.MustSym())
+	case xdr.ScValTypeScvMap:
+		entries := value.MustMap()
+		out := make(map[string]any, len(*entries))
+		for _, entry := range *entries {
+			out[fmt.Sprint(scValToAny(entry.Key))] = scValToAny(entry.Val)
+		}
+		return out
+	case xdr.ScValTypeScvVec:
+		items := value.MustVec()
+		out := make([]any, 0, len(*items))
+		for _, item := range *items {
+			out = append(out, scValToAny(item))
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
 func (c *mockContractClient) ContractID() string {
 	return c.contractID
 }
@@ -485,4 +742,27 @@ func (c *mockContractClient) IsValidMethodology(ctx context.Context, tokenID int
 	defer c.mu.Unlock()
 	_, ok := c.minted[tokenID]
 	return ok, nil
+}
+
+func (c *mockContractClient) GetMethodologyMeta(ctx context.Context, tokenID int) (*MethodologyMeta, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	meta, ok := c.minted[tokenID]
+	if !ok {
+		return nil, fmt.Errorf("methodology token %d not found", tokenID)
+	}
+	return &meta, nil
+}
+
+func (c *mockContractClient) GetSupplyCapConfiguration(ctx context.Context, tokenID int) (*CapConfigEnvelope, error) {
+	if tokenID <= 0 {
+		return nil, fmt.Errorf("invalid methodology token id")
+	}
+	return &CapConfigEnvelope{
+		MethodologyTokenID: tokenID,
+		MaxSupply:          c.defaultMaxSupply,
+		RawConfiguration:   map[string]any{"max_supply": c.defaultMaxSupply},
+		SourceType:         CapSourceContract,
+		SourceReference:    "mock",
+	}, nil
 }

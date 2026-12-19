@@ -61,9 +61,17 @@ func NewService(
 	walletResolver payments.WalletResolver,
 	sorobanRPCURL string,
 	sorobanNetworkPassphrase string,
+	horizonURL string,
 	sellerAuthorizer SellerAuthorizer,
-) Service {
-	stellarClient := tokenization.NewClientFromEnv(sorobanRPCURL, sorobanNetworkPassphrase)
+) (Service, error) {
+	stellarClient, err := tokenization.NewClientFromEnv(sorobanRPCURL, sorobanNetworkPassphrase, horizonURL)
+	if err != nil {
+		return nil, err
+	}
+	payoutExecutor, err := payments.NewPayoutExecutorFromEnv(walletResolver, sorobanNetworkPassphrase, horizonURL)
+	if err != nil {
+		return nil, err
+	}
 	monitor := tokenization.NewMonitor()
 	return &service{
 		repo:             repo,
@@ -73,11 +81,11 @@ func NewService(
 		workflow:         tokenization.NewWorkflow(stellarClient, monitor, methService),
 		processor:        payments.NewMockProcessor(),
 		distributor:      payments.NewDistributor(),
-		payoutExecutor:   payments.NewPayoutExecutorFromEnv(walletResolver),
+		payoutExecutor:   payoutExecutor,
 		methService:      methService,
 		capService:       capService,
 		sellerAuthorizer: sellerAuthorizer,
-	}
+	}, nil
 }
 
 func (s *service) CalculateCredits(ctx context.Context, projectID uuid.UUID, req CalculateCreditsRequest) (*CarbonCredit, error) {
