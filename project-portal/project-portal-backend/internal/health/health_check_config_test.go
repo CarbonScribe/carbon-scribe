@@ -71,6 +71,12 @@ func (f *fakeConfigRepository) UpdateSystemAlert(ctx context.Context, alert *Sys
 func (f *fakeConfigRepository) GetLatestSnapshot(ctx context.Context, snapshotType string) (*SystemStatusSnapshot, error) {
 	return nil, errors.New("not implemented")
 }
+func (f *fakeConfigRepository) ListSnapshots(ctx context.Context, snapshotType string, limit int) ([]SystemStatusSnapshot, error) {
+	return nil, errors.New("not implemented")
+}
+func (f *fakeConfigRepository) GetSnapshotByID(ctx context.Context, id string) (*SystemStatusSnapshot, error) {
+	return nil, errors.New("not implemented")
+}
 func (f *fakeConfigRepository) ListServiceDependencies(ctx context.Context) ([]ServiceDependency, error) {
 	return nil, errors.New("not implemented")
 }
