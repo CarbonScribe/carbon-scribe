@@ -83,6 +83,13 @@ export interface HealthCheckConfigUpdate {
   retries: number;
 }
 
+export interface DailyReport {
+  id: string;
+  date: string;
+  sizeBytes: number;
+  status: string;
+}
+
 export interface HealthSlice {
   // State
   detailedStatus: SystemStatusSnapshot | null;
@@ -93,6 +100,7 @@ export interface HealthSlice {
   uptimeStats: UptimeStat[] | null;
   maintenanceEvents: MaintenanceEvent[];
   healthCheckConfig: HealthCheckConfig | null;
+  dailyReports: DailyReport[];
 
   healthLoading: {
     isFetchingStatus: boolean;
@@ -105,6 +113,8 @@ export interface HealthSlice {
     isFetchingMaintenance: boolean;
     isFetchingHealthCheckConfig: boolean;
     isSavingHealthCheckConfig: boolean;
+    isFetchingDailyReports: boolean;
+    isDownloadingDailyReport: boolean;
   };
   healthErrors: {
     status: string | null;
@@ -116,6 +126,7 @@ export interface HealthSlice {
     uptime: string | null;
     maintenance: string | null;
     healthCheckConfig: string | null;
+    dailyReports: string | null;
   };
 
   // Actions
@@ -129,5 +140,7 @@ export interface HealthSlice {
   fetchMaintenanceSchedule: () => Promise<void>;
   fetchHealthCheckConfig: (serviceId: string) => Promise<void>;
   updateHealthCheckConfig: (serviceId: string, update: HealthCheckConfigUpdate) => Promise<boolean>;
+  fetchDailyReports: () => Promise<void>;
+  downloadDailyReport: (id: string, filename: string) => Promise<boolean>;
   clearHealthData: () => void;
 }
