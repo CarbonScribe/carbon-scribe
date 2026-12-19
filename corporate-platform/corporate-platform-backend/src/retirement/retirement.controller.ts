@@ -51,6 +51,7 @@ import {
 } from './idempotency/idempotency.interceptor';
 import { IdempotencyKeyService } from './idempotency/idempotency-key.service';
 import { IdempotencyKeyValidator } from './idempotency/idempotency-key.validator';
+import { StellarExplorerService } from '../stellar/explorer/stellar-explorer.service';
 
 /** How often (ms) the SSE feed polls for new retirements */
 const SSE_POLL_INTERVAL_MS = 5_000;
@@ -66,6 +67,7 @@ export class RetirementController {
     private prisma: PrismaService,
     private securityService: SecurityService,
     private idempotencyKeyService: IdempotencyKeyService,
+    private explorerService: StellarExplorerService,
   ) {}
 
   /**
@@ -368,6 +370,8 @@ export class RetirementController {
         purpose: r.purpose,
         projectName: r.credit.projectName,
         transactionHash: r.transactionHash,
+        transactionUrl: this.explorerService.txUrl(r.transactionHash),
+        chainStatus: r.chainStatus,
         retiredAt: r.retiredAt,
         contractId: process.env.RETIREMENT_TRACKER_CONTRACT_ID || '',
       })),
@@ -388,7 +392,10 @@ export class RetirementController {
     if (retirement.companyId !== user.companyId) {
       throw new NotFoundException('Retirement not found');
     }
-    return retirement;
+    return {
+      ...retirement,
+      transactionUrl: this.explorerService.txUrl(retirement.transactionHash),
+    };
   }
 
   @Get(':id/certificate')
@@ -417,6 +424,7 @@ export class RetirementController {
       creditPurpose: retirement.purpose,
       transactionHash: retirement.transactionHash,
       pdfUrl: `/api/v1/retirements/${retirement.id}/certificate`,
+      isSimulated: retirement.isSimulated,
     };
 
     return this.certificateService.generateCertificate(certificateData, res);
