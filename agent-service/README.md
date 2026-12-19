@@ -172,6 +172,7 @@ npx openapi-typescript ../../agent-service/openapi.yaml -o src/agents/agent-serv
 | `ANTHROPIC_MAX_RETRIES` | SDK retries for transient Anthropic API failures | `2` |
 | `ANTHROPIC_TIMEOUT_MS` | Timeout for each Anthropic HTTP attempt in milliseconds | `60000` |
 | `AGENT_SERVICE_JWT_SECRET` | Secret used to sign outbound service tokens | - |
+| `PROJECT_PORTAL_OUTBOUND_JWT_SECRET` | Secret used to sign service tokens for project-portal requests | - |
 | `CORPORATE_PLATFORM_JWT_SECRET` | Inbound JWT secret for corporate-platform calls | - |
 | `PROJECT_PORTAL_JWT_SECRET` | Inbound JWT secret for project-portal calls | - |
 | `APPROVAL_REVIEWER_SERVICES` | Comma-separated list of services permitted to review approvals | `""` |
