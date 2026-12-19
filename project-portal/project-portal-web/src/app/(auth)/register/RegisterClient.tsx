@@ -7,11 +7,12 @@ import { Mail, Lock, ChevronRight, AlertCircle, Loader2, User, Building2 } from 
 import { Turnstile } from 'react-turnstile';
 import { showToast } from '@/components/ui/Toast';
 import AuthNavigation from '@/components/AuthNavigation';
+import { safeRedirectPath } from '@/lib/auth/safeRedirectPath';
 
 export default function RegisterClient() {
   const router = useRouter();
   const params = useSearchParams();
-  const next = params.get('next') || '/';
+  const next = safeRedirectPath(params.get('next'));
 
   // Store actions/state
   const register = useStore((s) => s.register);

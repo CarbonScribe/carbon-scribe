@@ -1,4 +1,4 @@
-import { getAccessToken } from '@/lib/auth/token-storage';
+import { authorizedFetch } from '@/lib/api/authorizedFetch';
 import { apiUrl } from '@/lib/api/api-url';
 import { ApiResponse, apiClient, ApiFetchOptions } from './api-client';
 import type {
@@ -144,11 +144,7 @@ class RetirementService {
    * Download retirement history as a CSV blob.
    */
   async exportCsv(): Promise<Blob | null> {
-    const token =
-      getAccessToken();
-    const res = await fetch(apiUrl('/retirements/export/csv'), {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
+    const res = await authorizedFetch(apiUrl('/retirements/export/csv'));
     if (!res.ok) return null;
     return res.blob();
   }
