@@ -525,5 +525,79 @@ describe('IpfsManager', () => {
     // suppress unused var warning
     void original
   })
+
+  // ── Batch pin validation and review (#908) ───────────────────────────────
+
+  const VALID_CID_A = 'QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG'
+  const VALID_CID_B = 'bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi'
+
+  it('blocks pinning and lists invalid CIDs inline instead of pinning any token', async () => {
+    render(<IpfsManager />)
+    await screen.findByText('report.pdf')
+
+    const textarea = screen.getByPlaceholderText(/enter cids separated by comma/i)
+    fireEvent.change(textarea, { target: { value: `${VALID_CID_A}, not-a-cid` } })
+    fireEvent.click(screen.getByRole('button', { name: /review & pin/i }))
+
+    expect(await screen.findByText('not-a-cid', { selector: 'li' })).toBeInTheDocument()
+    expect(screen.queryByRole('dialog', { name: /review/i })).not.toBeInTheDocument()
+    expect(batchPinMock).not.toHaveBeenCalled()
+  })
+
+  it('removes duplicates and shows a review dialog with the CID count before pinning', async () => {
+    render(<IpfsManager />)
+    await screen.findByText('report.pdf')
+
+    const textarea = screen.getByPlaceholderText(/enter cids separated by comma/i)
+    fireEvent.change(textarea, { target: { value: `${VALID_CID_A}, ${VALID_CID_A}, ${VALID_CID_B}` } })
+    fireEvent.click(screen.getByRole('button', { name: /review & pin/i }))
+
+    expect(await screen.findByText(/review 2 cids to pin/i)).toBeInTheDocument()
+    expect(screen.getByText(/1 duplicate removed/i)).toBeInTheDocument()
+    expect(batchPinMock).not.toHaveBeenCalled()
+  })
+
+  it('pins only after confirming the review dialog, and shows per-CID results', async () => {
+    batchPinMock.mockResolvedValue({
+      success: true,
+      data: [
+        { cid: VALID_CID_A, success: true },
+        { cid: VALID_CID_B, success: false, error: 'provider rejected' },
+      ],
+    })
+
+    render(<IpfsManager />)
+    await screen.findByText('report.pdf')
+
+    const textarea = screen.getByPlaceholderText(/enter cids separated by comma/i)
+    fireEvent.change(textarea, { target: { value: `${VALID_CID_A}, ${VALID_CID_B}` } })
+    fireEvent.click(screen.getByRole('button', { name: /review & pin/i }))
+
+    const dialog = await screen.findByRole('dialog', { name: /review 2 cids to pin/i })
+    expect(batchPinMock).not.toHaveBeenCalled()
+
+    fireEvent.click(within(dialog).getByRole('button', { name: /^pin 2 cids$/i }))
+
+    await waitFor(() => expect(batchPinMock).toHaveBeenCalledWith([VALID_CID_A, VALID_CID_B]))
+    expect(await screen.findByText(/failed: provider rejected/i)).toBeInTheDocument()
+  })
+
+  it('blocks batches over the configured size cap', async () => {
+    const BASE58_CHARS = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
+    const tooMany = Array.from(
+      { length: 51 },
+      (_, i) => `${VALID_CID_A.slice(0, -1)}${BASE58_CHARS[i % BASE58_CHARS.length]}`,
+    ).join(',')
+
+    render(<IpfsManager />)
+    await screen.findByText('report.pdf')
+
+    const textarea = screen.getByPlaceholderText(/enter cids separated by comma/i)
+    fireEvent.change(textarea, { target: { value: tooMany } })
+    fireEvent.click(screen.getByRole('button', { name: /review & pin/i }))
+
+    expect(await screen.findByText(/split into batches of 50 or fewer/i)).toBeInTheDocument()
+    expect(batchPinMock).not.toHaveBeenCalled()
+  })
 })
 
