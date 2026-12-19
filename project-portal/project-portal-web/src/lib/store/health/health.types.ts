@@ -69,6 +69,20 @@ export interface MaintenanceEvent {
   endTime: string;
 }
 
+export interface HealthCheckConfig {
+  id: string;
+  serviceName: string;
+  intervalSeconds: number;
+  timeoutSeconds: number;
+  retries: number;
+}
+
+export interface HealthCheckConfigUpdate {
+  intervalSeconds: number;
+  timeoutSeconds: number;
+  retries: number;
+}
+
 export interface HealthSlice {
   // State
   detailedStatus: SystemStatusSnapshot | null;
@@ -78,6 +92,7 @@ export interface HealthSlice {
   dependencies: ServiceDependency[];
   uptimeStats: UptimeStat[] | null;
   maintenanceEvents: MaintenanceEvent[];
+  healthCheckConfig: HealthCheckConfig | null;
 
   healthLoading: {
     isFetchingStatus: boolean;
@@ -88,6 +103,8 @@ export interface HealthSlice {
     isAcknowledgingAlert: boolean;
     isFetchingUptime: boolean;
     isFetchingMaintenance: boolean;
+    isFetchingHealthCheckConfig: boolean;
+    isSavingHealthCheckConfig: boolean;
   };
   healthErrors: {
     status: string | null;
@@ -98,6 +115,7 @@ export interface HealthSlice {
     acknowledge: string | null;
     uptime: string | null;
     maintenance: string | null;
+    healthCheckConfig: string | null;
   };
 
   // Actions
@@ -109,5 +127,7 @@ export interface HealthSlice {
   fetchDependencies: () => Promise<void>;
   fetchUptimeStats: () => Promise<void>;
   fetchMaintenanceSchedule: () => Promise<void>;
+  fetchHealthCheckConfig: (serviceId: string) => Promise<void>;
+  updateHealthCheckConfig: (serviceId: string, update: HealthCheckConfigUpdate) => Promise<boolean>;
   clearHealthData: () => void;
 }
