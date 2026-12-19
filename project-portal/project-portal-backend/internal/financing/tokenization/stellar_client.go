@@ -72,6 +72,7 @@ type Client interface {
 
 type RealStellarClient struct {
 	contractID        string
+	rpcURL            string
 	rpc               *rpcclient.Client
 	horizon           horizonclient.ClientInterface
 	networkPassphrase string
@@ -82,23 +83,44 @@ type RealStellarClient struct {
 
 type MockStellarClient struct{}
 
-// NewClientFromEnv constructs the Stellar client. rpcURL and
-// networkPassphrase (#794) come from internal/config — the single source
-// for both, resolved once at startup (which already applies the testnet
-// default outside production) — rather than this function reading
-// STELLAR_RPC_URL/STELLAR_NETWORK_PASSPHRASE and applying its own fallback.
-func NewClientFromEnv(rpcURL, networkPassphrase string) Client {
+// NewClientFromEnv constructs the Stellar client using values resolved by
+// internal/config at startup.
+func NewClientFromEnv(rpcURL, networkPassphrase, horizonURL string) (Client, error) {
+	rpcURL = strings.TrimSpace(rpcURL)
+	networkPassphrase = strings.TrimSpace(networkPassphrase)
+	horizonURL = strings.TrimSpace(horizonURL)
+	if rpcURL == "" {
+		return nil, fmt.Errorf("SOROBAN_RPC_URL must be set")
+	}
+	if networkPassphrase == "" {
+		return nil, fmt.Errorf("STELLAR_NETWORK_PASSPHRASE must be set")
+	}
+	if horizonURL == "" {
+		return nil, fmt.Errorf("STELLAR_HORIZON_URL must be set")
+	}
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("CARBON_ASSET_USE_MOCK")), "true") {
-		return &MockStellarClient{}
+		return &MockStellarClient{}, nil
 	}
-	client, err := newRealClientFromEnv(rpcURL, networkPassphrase)
+	client, err := newRealClientFromEnv(rpcURL, networkPassphrase, horizonURL)
 	if err != nil {
-		return &MockStellarClient{}
+		return &MockStellarClient{}, nil
 	}
-	return client
+	return client, nil
 }
 
-func newRealClientFromEnv(rpcURL, networkPassphrase string) (*RealStellarClient, error) {
+func newRealClientFromEnv(rpcURL, networkPassphrase, horizonURL string) (*RealStellarClient, error) {
+	rpcURL = strings.TrimSpace(rpcURL)
+	networkPassphrase = strings.TrimSpace(networkPassphrase)
+	horizonURL = strings.TrimSpace(horizonURL)
+	if rpcURL == "" {
+		return nil, fmt.Errorf("SOROBAN_RPC_URL must be set")
+	}
+	if networkPassphrase == "" {
+		return nil, fmt.Errorf("STELLAR_NETWORK_PASSPHRASE must be set")
+	}
+	if horizonURL == "" {
+		return nil, fmt.Errorf("STELLAR_HORIZON_URL must be set")
+	}
 	seed := strings.TrimSpace(os.Getenv("CARBON_ASSET_AUTHORITY_SECRET_KEY"))
 	if seed == "" {
 		seed = strings.TrimSpace(os.Getenv("STELLAR_SECRET_KEY"))
@@ -123,16 +145,12 @@ func newRealClientFromEnv(rpcURL, networkPassphrase string) (*RealStellarClient,
 		}
 	}
 
-	horizonURL := strings.TrimSpace(os.Getenv("STELLAR_HORIZON_URL"))
-	if horizonURL == "" {
-		horizonURL = defaultHorizonURL
-	}
-
 	loadTrustlineLimitsFromEnv()
 	loadAuthRequiredAssetsFromEnv()
 
 	return &RealStellarClient{
 		contractID:        contractID,
+		rpcURL:            rpcURL,
 		rpc:               rpcclient.NewClient(rpcURL, http.DefaultClient),
 		horizon:           &horizonclient.Client{HorizonURL: horizonURL, HTTP: http.DefaultClient},
 		networkPassphrase: networkPassphrase,

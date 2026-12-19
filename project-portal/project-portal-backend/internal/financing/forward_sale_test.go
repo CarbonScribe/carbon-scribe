@@ -118,13 +118,16 @@ func (f fakeSellerAuthorizer) IsAuthorizedSeller(ctx context.Context, projectID,
 	return f.authorizedUserIDs[userID], nil
 }
 
-func newTestService(repo Repository, authorizer SellerAuthorizer) *service {
-	return NewService(repo, nil, nil, nil, "", "", authorizer).(*service)
+func newTestService(t *testing.T, repo Repository, authorizer SellerAuthorizer) *service {
+	t.Helper()
+	svc, err := NewService(repo, nil, nil, nil, "https://rpc.example.com", "Test Passphrase", "https://horizon.example.com", authorizer)
+	require.NoError(t, err)
+	return svc.(*service)
 }
 
 func TestCreateForwardSale_AlwaysPendingUnsignedNoDeposit(t *testing.T) {
 	repo := newFakeForwardSaleRepo()
-	svc := newTestService(repo, fakeSellerAuthorizer{})
+	svc := newTestService(t, repo, fakeSellerAuthorizer{})
 
 	agreement, err := svc.CreateForwardSale(context.Background(), CreateForwardSaleRequest{
 		ProjectID:      uuid.New(),
@@ -147,7 +150,7 @@ func TestCreateForwardSale_AlwaysPendingUnsignedNoDeposit(t *testing.T) {
 
 func TestCreateForwardSale_InvalidContractHashRejected(t *testing.T) {
 	repo := newFakeForwardSaleRepo()
-	svc := newTestService(repo, fakeSellerAuthorizer{})
+	svc := newTestService(t, repo, fakeSellerAuthorizer{})
 
 	_, err := svc.CreateForwardSale(context.Background(), CreateForwardSaleRequest{
 		ProjectID:      uuid.New(),
@@ -165,7 +168,7 @@ func TestCreateForwardSale_InvalidContractHashRejected(t *testing.T) {
 
 func TestCreateForwardSale_ValidContractHashAccepted(t *testing.T) {
 	repo := newFakeForwardSaleRepo()
-	svc := newTestService(repo, fakeSellerAuthorizer{})
+	svc := newTestService(t, repo, fakeSellerAuthorizer{})
 
 	validHash := "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
 	agreement, err := svc.CreateForwardSale(context.Background(), CreateForwardSaleRequest{
@@ -188,7 +191,7 @@ func TestSignForwardSale_BuyerCanSign(t *testing.T) {
 	buyerID := uuid.New()
 	agreement := &ForwardSaleAgreement{ID: uuid.New(), ProjectID: uuid.New(), BuyerID: buyerID, Status: ForwardSaleStatusPending}
 	require.NoError(t, repo.CreateForwardSale(context.Background(), agreement))
-	svc := newTestService(repo, fakeSellerAuthorizer{})
+	svc := newTestService(t, repo, fakeSellerAuthorizer{})
 
 	updated, err := svc.SignForwardSale(context.Background(), agreement.ID, buyerID)
 
@@ -204,7 +207,7 @@ func TestSignForwardSale_AuthorizedSellerCanSign(t *testing.T) {
 	agreement := &ForwardSaleAgreement{ID: uuid.New(), ProjectID: projectID, BuyerID: uuid.New(), Status: ForwardSaleStatusPending}
 	require.NoError(t, repo.CreateForwardSale(context.Background(), agreement))
 	sellerID := uuid.New()
-	svc := newTestService(repo, fakeSellerAuthorizer{authorizedUserIDs: map[string]bool{sellerID.String(): true}})
+	svc := newTestService(t, repo, fakeSellerAuthorizer{authorizedUserIDs: map[string]bool{sellerID.String(): true}})
 
 	updated, err := svc.SignForwardSale(context.Background(), agreement.ID, sellerID)
 
@@ -217,7 +220,7 @@ func TestSignForwardSale_NonPartyRejected(t *testing.T) {
 	repo := newFakeForwardSaleRepo()
 	agreement := &ForwardSaleAgreement{ID: uuid.New(), ProjectID: uuid.New(), BuyerID: uuid.New(), Status: ForwardSaleStatusPending}
 	require.NoError(t, repo.CreateForwardSale(context.Background(), agreement))
-	svc := newTestService(repo, fakeSellerAuthorizer{})
+	svc := newTestService(t, repo, fakeSellerAuthorizer{})
 
 	_, err := svc.SignForwardSale(context.Background(), agreement.ID, uuid.New())
 
@@ -239,7 +242,7 @@ func TestForwardSale_ActivatesOnlyWithBothSignaturesAndVerifiedDeposit(t *testin
 		Status:         ForwardSaleStatusPending,
 	}
 	require.NoError(t, repo.CreateForwardSale(context.Background(), agreement))
-	svc := newTestService(repo, fakeSellerAuthorizer{authorizedUserIDs: map[string]bool{sellerID.String(): true}})
+	svc := newTestService(t, repo, fakeSellerAuthorizer{authorizedUserIDs: map[string]bool{sellerID.String(): true}})
 	ctx := context.Background()
 
 	_, err := svc.SignForwardSale(ctx, agreement.ID, buyerID)
@@ -279,7 +282,7 @@ func TestForwardSale_DepositAmountMismatchNotMarkedPaid(t *testing.T) {
 		Status:         ForwardSaleStatusPending,
 	}
 	require.NoError(t, repo.CreateForwardSale(context.Background(), agreement))
-	svc := newTestService(repo, fakeSellerAuthorizer{})
+	svc := newTestService(t, repo, fakeSellerAuthorizer{})
 	ctx := context.Background()
 
 	payment := &PaymentTransaction{
@@ -311,7 +314,7 @@ func TestForwardSale_PaymentNotYetCompletedDoesNotMarkDepositPaid(t *testing.T) 
 		Status:         ForwardSaleStatusPending,
 	}
 	require.NoError(t, repo.CreateForwardSale(context.Background(), agreement))
-	svc := newTestService(repo, fakeSellerAuthorizer{})
+	svc := newTestService(t, repo, fakeSellerAuthorizer{})
 	ctx := context.Background()
 
 	payment := &PaymentTransaction{
