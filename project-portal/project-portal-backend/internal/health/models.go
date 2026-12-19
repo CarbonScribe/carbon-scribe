@@ -42,6 +42,7 @@ type ServiceHealthCheck struct {
 	// Scheduling
 	IntervalSeconds int `gorm:"type:integer;not null;default:60" json:"interval_seconds"`
 	TimeoutSeconds  int `gorm:"type:integer;not null;default:10" json:"timeout_seconds"`
+	Retries         int `gorm:"type:integer;not null;default:3" json:"retries"`
 
 	// Status
 	LastCheckTime       *time.Time `gorm:"type:timestamptz" json:"last_check_time"`
@@ -272,6 +273,14 @@ type CreateServiceHealthCheckRequest struct {
 	AlertThresholdFailures int            `json:"alert_threshold_failures"`
 	AlertSeverity          string         `json:"alert_severity"`
 	IsEnabled              bool           `json:"is_enabled"`
+}
+
+// UpdateHealthCheckConfigRequest represents the request to update a
+// service's health check configuration (#901).
+type UpdateHealthCheckConfigRequest struct {
+	IntervalSeconds int `json:"interval_seconds" binding:"required"`
+	TimeoutSeconds  int `json:"timeout_seconds" binding:"required"`
+	Retries         int `json:"retries"`
 }
 
 // AlertQuery represents query parameters for filtering alerts
