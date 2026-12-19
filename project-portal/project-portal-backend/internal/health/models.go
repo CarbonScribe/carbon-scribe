@@ -312,3 +312,12 @@ type UptimeResponse struct {
 	Services  []ServiceUptime `json:"services"`
 	Timestamp time.Time       `json:"timestamp"`
 }
+
+// DailyReportSummary represents metadata for a single daily health report,
+// without its full content, for listing (#902).
+type DailyReportSummary struct {
+	ID        string    `json:"id"`
+	Date      time.Time `json:"date"`
+	SizeBytes int       `json:"size_bytes"`
+	Status    string    `json:"status"`
+}
