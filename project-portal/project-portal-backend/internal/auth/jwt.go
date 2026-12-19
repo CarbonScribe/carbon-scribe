@@ -31,14 +31,19 @@ func NewTokenManager(secret string, accessExpiry, refreshExpiry time.Duration) *
 
 // GenerateTokenPair generates both access and refresh tokens
 func (tm *TokenManager) GenerateTokenPair(user *User, permissions []string) (*TokenResponse, error) {
-	accessToken, err := tm.GenerateAccessToken(user, permissions)
+	tokenResponse, _, _, err := tm.GenerateTokenPairForSession(user, permissions, "")
+	return tokenResponse, err
+}
+
+func (tm *TokenManager) GenerateTokenPairForSession(user *User, permissions []string, sessionID string) (*TokenResponse, string, string, error) {
+	accessToken, accessJTI, err := tm.generateAccessToken(user, permissions, sessionID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to generate access token: %w", err)
+		return nil, "", "", fmt.Errorf("failed to generate access token: %w", err)
 	}
 
-	refreshToken, err := tm.GenerateRefreshToken(user)
+	refreshToken, refreshJTI, err := tm.GenerateRefreshTokenForSession(user, sessionID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to generate refresh token: %w", err)
+		return nil, "", "", fmt.Errorf("failed to generate refresh token: %w", err)
 	}
 
 	// Return both tokens along with metadata
@@ -47,11 +52,16 @@ func (tm *TokenManager) GenerateTokenPair(user *User, permissions []string) (*To
 		RefreshToken: refreshToken,
 		ExpiresIn:    int64(tm.AccessTokenExpiry.Seconds()),
 		TokenType:    "Bearer",
-	}, nil
+	}, accessJTI, refreshJTI, nil
 }
 
 // GenerateAccessToken generates an access token for a user
 func (tm *TokenManager) GenerateAccessToken(user *User, permissions []string) (string, error) {
+	token, _, err := tm.generateAccessToken(user, permissions, "")
+	return token, err
+}
+
+func (tm *TokenManager) generateAccessToken(user *User, permissions []string, sessionID string) (string, string, error) {
 	jti := uuid.New().String()
 
 	claims := jwt.MapClaims{
@@ -64,6 +74,9 @@ func (tm *TokenManager) GenerateAccessToken(user *User, permissions []string) (s
 		"iat":         time.Now().Unix(),
 		"exp":         time.Now().Add(tm.AccessTokenExpiry).Unix(),
 	}
+	if sessionID != "" {
+		claims["session_id"] = sessionID
+	}
 
 	if user.WalletAddress != "" {
 		claims["wallet_address"] = user.WalletAddress
@@ -72,14 +85,19 @@ func (tm *TokenManager) GenerateAccessToken(user *User, permissions []string) (s
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 	tokenStr, err := token.SignedString([]byte(tm.Secret))
 	if err != nil {
-		return "", fmt.Errorf("failed to sign access token: %w", err)
+		return "", "", fmt.Errorf("failed to sign access token: %w", err)
 	}
 
-	return tokenStr, nil
+	return tokenStr, jti, nil
 }
 
 // GenerateRefreshToken generates a refresh token for a user
 func (tm *TokenManager) GenerateRefreshToken(user *User) (string, error) {
+	token, _, err := tm.GenerateRefreshTokenForSession(user, "")
+	return token, err
+}
+
+func (tm *TokenManager) GenerateRefreshTokenForSession(user *User, sessionID string) (string, string, error) {
 	jti := uuid.New().String()
 
 	claims := jwt.MapClaims{
@@ -89,14 +107,17 @@ func (tm *TokenManager) GenerateRefreshToken(user *User) (string, error) {
 		"iat":        time.Now().Unix(),
 		"exp":        time.Now().Add(tm.RefreshTokenExpiry).Unix(),
 	}
+	if sessionID != "" {
+		claims["session_id"] = sessionID
+	}
 
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 	tokenStr, err := token.SignedString([]byte(tm.Secret))
 	if err != nil {
-		return "", fmt.Errorf("failed to sign refresh token: %w", err)
+		return "", "", fmt.Errorf("failed to sign refresh token: %w", err)
 	}
 
-	return tokenStr, nil
+	return tokenStr, jti, nil
 }
 
 // ValidateToken validates a JWT token and returns the claims

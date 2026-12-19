@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,6 +31,10 @@ func TestCollaborationE2E_ErrorHandling(t *testing.T) {
 	collaboration.RegisterRoutes(v1, handler, tokenManager)
 
 	token := bearerTokenForUser(t, tokenManager, "test-user")
+	// Invite routes require a manager/owner role (#899); use a manager
+	// token for invite requests below so these cases still exercise field
+	// validation rather than being short-circuited by the role check.
+	managerToken := bearerTokenForUser(t, tokenManager, "manager-user")
 
 	t.Run("malformed json returns 400", func(t *testing.T) {
 		req := httptest.NewRequest("POST", "/api/v1/collaboration/comments", bytes.NewBuffer([]byte("{invalid json")))
@@ -101,7 +106,11 @@ func TestCollaborationE2E_ErrorHandling(t *testing.T) {
 
 				req := httptest.NewRequest("POST", tt.path, bytes.NewBuffer(payload))
 				req.Header.Set("Content-Type", "application/json")
-				req.Header.Set("Authorization", "Bearer "+token)
+				requestToken := token
+				if strings.Contains(tt.path, "/invite") {
+					requestToken = managerToken
+				}
+				req.Header.Set("Authorization", "Bearer "+requestToken)
 
 				resp := httptest.NewRecorder()
 				router.ServeHTTP(resp, req)
@@ -120,7 +129,7 @@ func TestCollaborationE2E_ErrorHandling(t *testing.T) {
 
 		req := httptest.NewRequest("POST", "/api/v1/collaboration/projects/p1/invite", bytes.NewBuffer(payload))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Authorization", "Bearer "+managerToken)
 
 		resp := httptest.NewRecorder()
 		router.ServeHTTP(resp, req)

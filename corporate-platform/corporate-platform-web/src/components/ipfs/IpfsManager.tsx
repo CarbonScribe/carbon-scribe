@@ -27,8 +27,16 @@ import {
 } from '@/lib/utils/fileValidation'
 import { useChunkedUpload } from '@/hooks/useChunkedUpload'
 import { Pagination } from '@/components/common/Pagination'
-import type { IpfsDocumentRecord, IpfsDocumentType } from '@/types/ipfs'
+import type { IpfsDocumentRecord, IpfsDocumentType, IpfsPinBatchResponseItem } from '@/types/ipfs'
 import { apiUrl } from '@/lib/api/api-url'
+import { parseBatchCids } from '@/lib/ipfs/cidValidation'
+
+/** Max CIDs accepted in a single batch pin request (#908): pins cost provider quota. */
+const MAX_BATCH_PIN_SIZE = 50
+
+interface BatchPinResultItem extends IpfsPinBatchResponseItem {
+  alreadyPinned: boolean
+}
 
 const documentTypes: IpfsDocumentType[] = [
   'CERTIFICATE',
@@ -284,6 +292,69 @@ function DeleteConfirmDialog({ candidate, onConfirm, onCancel, deleting }: Delet
   )
 }
 
+interface BatchPinReviewDialogProps {
+  cids: string[]
+  duplicatesRemoved: number
+  onConfirm: () => void
+  onCancel: () => void
+  pinning: boolean
+}
+
+function BatchPinReviewDialog({ cids, duplicatesRemoved, onConfirm, onCancel, pinning }: BatchPinReviewDialogProps) {
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="batch-pin-review-title"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+    >
+      <div className="w-full max-w-md rounded-xl bg-white dark:bg-gray-900 shadow-xl p-6 space-y-4">
+        <div>
+          <h2 id="batch-pin-review-title" className="text-base font-semibold text-gray-900 dark:text-white">
+            Review {cids.length} CID{cids.length === 1 ? '' : 's'} to pin
+          </h2>
+          {duplicatesRemoved > 0 && (
+            <p className="mt-1 text-sm text-gray-600 dark:text-gray-400">
+              {duplicatesRemoved} duplicate{duplicatesRemoved === 1 ? '' : 's'} removed from your list.
+            </p>
+          )}
+        </div>
+
+        <ul className="max-h-48 overflow-y-auto rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 p-3 text-xs font-mono space-y-1">
+          {cids.map((cid) => (
+            <li key={cid} className="break-all text-gray-700 dark:text-gray-300">{cid}</li>
+          ))}
+        </ul>
+
+        <div className="flex justify-end gap-3 pt-2">
+          <button
+            type="button"
+            className="corporate-btn-secondary px-4 py-2 text-sm"
+            onClick={onCancel}
+            disabled={pinning}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="corporate-btn-primary px-4 py-2 text-sm inline-flex items-center gap-2 disabled:opacity-50"
+            onClick={onConfirm}
+            disabled={pinning}
+          >
+            {pinning ? (
+              <>
+                <Loader2 size={14} className="animate-spin" /> Pinning…
+              </>
+            ) : (
+              `Pin ${cids.length} CID${cids.length === 1 ? '' : 's'}`
+            )}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 export default function IpfsManager() {
   const { user } = useAuth()
 
@@ -308,6 +379,10 @@ export default function IpfsManager() {
 
   const [batchFiles, setBatchFiles] = useState<File[]>([])
   const [batchPinCids, setBatchPinCids] = useState('')
+  const [batchPinInvalidCids, setBatchPinInvalidCids] = useState<string[]>([])
+  const [batchPinDuplicatesRemoved, setBatchPinDuplicatesRemoved] = useState(0)
+  const [batchPinReviewCids, setBatchPinReviewCids] = useState<string[] | null>(null)
+  const [batchPinResults, setBatchPinResults] = useState<BatchPinResultItem[] | null>(null)
 
   const [cidLookup, setCidLookup] = useState('')
   const [cidData, setCidData] = useState<any>(null)
@@ -834,31 +909,65 @@ export default function IpfsManager() {
   // Batch pin
   // ---------------------------------------------------------------------------
 
-  const onBatchPin = async () => {
-    const cids = batchPinCids
-      .split(/\s|,|\n/)
-      .map((cid) => cid.trim())
-      .filter(Boolean)
+  const onReviewBatchPin = () => {
+    const { cids, invalid, duplicatesRemoved } = parseBatchCids(batchPinCids)
 
-    if (!cids.length) {
+    setBatchPinInvalidCids(invalid)
+    setBatchPinDuplicatesRemoved(duplicatesRemoved)
+    setBatchPinResults(null)
+    setSuccess(null)
+
+    if (!cids.length && !invalid.length) {
       setError('Enter one or more CIDs to pin.')
       return
     }
+
+    if (invalid.length > 0) {
+      setError(null)
+      return
+    }
+
+    if (cids.length > MAX_BATCH_PIN_SIZE) {
+      setError(`Batch too large (${cids.length} CIDs). Split into batches of ${MAX_BATCH_PIN_SIZE} or fewer.`)
+      return
+    }
+
+    setError(null)
+    setBatchPinReviewCids(cids)
+  }
+
+  const onCancelBatchPinReview = () => {
+    setBatchPinReviewCids(null)
+  }
+
+  const onConfirmBatchPin = async () => {
+    if (!batchPinReviewCids) return
+
+    const alreadyPinnedCids = new Set(documents.filter((doc) => doc.pinned).map((doc) => doc.ipfsCid))
 
     setPinBusy(true)
     setError(null)
     setSuccess(null)
 
-    const response = await ipfsService.batchPin(cids)
+    const response = await ipfsService.batchPin(batchPinReviewCids)
 
     setPinBusy(false)
+    setBatchPinReviewCids(null)
 
     if (!response.success) {
       setError(response.error || 'Batch pin failed')
       return
     }
 
-    setSuccess(`Batch pin completed for ${response.data?.length || 0} CID(s).`)
+    const results = response.data || []
+    setBatchPinResults(
+      results.map((item) => ({ ...item, alreadyPinned: alreadyPinnedCids.has(item.cid) })),
+    )
+
+    const pinnedCount = results.filter((item) => item.success).length
+    setSuccess(`Batch pin completed for ${pinnedCount} of ${results.length} CID(s).`)
+
+    await loadDocuments()
   }
 
   // ---------------------------------------------------------------------------
@@ -1198,13 +1307,50 @@ export default function IpfsManager() {
             <ProgressBar state={batchUpload} />
             <textarea
               value={batchPinCids}
-              onChange={(event) => setBatchPinCids(event.target.value)}
+              onChange={(event) => {
+                setBatchPinCids(event.target.value)
+                setBatchPinInvalidCids([])
+              }}
               placeholder="Enter CIDs separated by comma, space, or newline"
               className="w-full min-h-24 rounded-lg border border-gray-200 dark:border-gray-700 px-3 py-2 text-sm bg-white dark:bg-gray-900"
             />
-            <button className="corporate-btn-secondary px-4 py-2 text-sm" type="button" disabled={anyBusy} onClick={() => void onBatchPin()}>
-              {pinBusy ? 'Pinning…' : 'Pin CIDs'}
+            {batchPinInvalidCids.length > 0 && (
+              <div className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700 dark:border-red-800 dark:bg-red-900/20 dark:text-red-300">
+                <AlertCircle size={16} className="mt-0.5 shrink-0" />
+                <div>
+                  <p>These entries aren&apos;t valid CIDs. Fix or remove them before pinning:</p>
+                  <ul className="mt-1 list-disc list-inside font-mono text-xs break-all">
+                    {batchPinInvalidCids.map((cid, index) => (
+                      <li key={`${cid}-${index}`}>{cid}</li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+            )}
+            <button className="corporate-btn-secondary px-4 py-2 text-sm" type="button" disabled={anyBusy} onClick={onReviewBatchPin}>
+              Review &amp; Pin
             </button>
+            {batchPinResults && (
+              <ul className="space-y-1 rounded-lg border border-gray-200 dark:border-gray-700 p-3 text-xs">
+                {batchPinResults.map((item) => (
+                  <li key={item.cid} className="flex items-start gap-2 font-mono break-all">
+                    {item.success ? (
+                      <CheckCircle2 size={14} className="mt-0.5 shrink-0 text-green-600" />
+                    ) : (
+                      <AlertCircle size={14} className="mt-0.5 shrink-0 text-red-600" />
+                    )}
+                    <span>
+                      {item.cid} —{' '}
+                      {item.success
+                        ? item.alreadyPinned
+                          ? 'already pinned'
+                          : 'pinned'
+                        : `failed: ${item.error || 'unknown error'}`}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
 
           {/* CID Retrieval */}
@@ -1386,6 +1532,16 @@ export default function IpfsManager() {
         onConfirm={() => void confirmDelete()}
         onCancel={cancelDelete}
         deleting={deleting}
+      />
+    )}
+
+    {batchPinReviewCids && (
+      <BatchPinReviewDialog
+        cids={batchPinReviewCids}
+        duplicatesRemoved={batchPinDuplicatesRemoved}
+        onConfirm={() => void onConfirmBatchPin()}
+        onCancel={onCancelBatchPinReview}
+        pinning={pinBusy}
       />
     )}
     </>

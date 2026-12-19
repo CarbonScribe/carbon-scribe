@@ -3,11 +3,17 @@ package health
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
 	"gorm.io/datatypes"
+	"gorm.io/gorm"
 )
+
+// ErrInvalidHealthCheckConfig is returned when a health check configuration
+// update fails validation (#901).
+var ErrInvalidHealthCheckConfig = errors.New("invalid health check configuration")
 
 // Service defines the interface for health business logic
 type Service interface {
@@ -22,6 +28,8 @@ type Service interface {
 
 	// Checks
 	CreateServiceHealthCheck(ctx context.Context, req CreateServiceHealthCheckRequest) (*ServiceHealthCheck, error)
+	GetHealthCheckConfig(ctx context.Context, serviceName string) (*ServiceHealthCheck, error)
+	UpdateHealthCheckConfig(ctx context.Context, serviceName string, req UpdateHealthCheckConfigRequest) (*ServiceHealthCheck, error)
 
 	// System Alerts
 	GetSystemAlerts(ctx context.Context, query AlertQuery) ([]SystemAlert, error)
@@ -29,6 +37,8 @@ type Service interface {
 
 	// Reports
 	GetDailyReport(ctx context.Context) (*SystemStatusSnapshot, error)
+	ListDailyReports(ctx context.Context) ([]DailyReportSummary, error)
+	GetDailyReportContent(ctx context.Context, id string) (filename string, content []byte, err error)
 
 	// Dependencies
 	GetDependencies(ctx context.Context) ([]ServiceDependency, error)
@@ -219,6 +229,62 @@ func (s *service) CreateServiceHealthCheck(ctx context.Context, req CreateServic
 	return check, nil
 }
 
+// GetHealthCheckConfig returns the health check configuration for a service,
+// creating one with sane defaults on first access (#901).
+func (s *service) GetHealthCheckConfig(ctx context.Context, serviceName string) (*ServiceHealthCheck, error) {
+	check, err := s.repo.GetServiceHealthCheckByName(ctx, serviceName)
+	if err == nil {
+		return check, nil
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, fmt.Errorf("failed to load health check config: %w", err)
+	}
+
+	check = &ServiceHealthCheck{
+		ServiceName:            serviceName,
+		CheckType:              "application",
+		CheckConfig:            datatypes.JSON([]byte("{}")),
+		IntervalSeconds:        60,
+		TimeoutSeconds:         5,
+		Retries:                3,
+		AlertThresholdFailures: 3,
+		AlertSeverity:          "critical",
+	}
+	if err := s.repo.CreateServiceHealthCheck(ctx, check); err != nil {
+		return nil, fmt.Errorf("failed to initialize health check config: %w", err)
+	}
+	return check, nil
+}
+
+// UpdateHealthCheckConfig validates and persists a service's health check
+// configuration (#901).
+func (s *service) UpdateHealthCheckConfig(ctx context.Context, serviceName string, req UpdateHealthCheckConfigRequest) (*ServiceHealthCheck, error) {
+	if req.IntervalSeconds < 10 {
+		return nil, fmt.Errorf("%w: interval_seconds must be at least 10", ErrInvalidHealthCheckConfig)
+	}
+	if req.TimeoutSeconds <= 0 || req.TimeoutSeconds >= req.IntervalSeconds {
+		return nil, fmt.Errorf("%w: timeout_seconds must be greater than 0 and less than interval_seconds", ErrInvalidHealthCheckConfig)
+	}
+	if req.Retries < 0 || req.Retries > 10 {
+		return nil, fmt.Errorf("%w: retries must be between 0 and 10", ErrInvalidHealthCheckConfig)
+	}
+
+	check, err := s.GetHealthCheckConfig(ctx, serviceName)
+	if err != nil {
+		return nil, err
+	}
+
+	check.IntervalSeconds = req.IntervalSeconds
+	check.TimeoutSeconds = req.TimeoutSeconds
+	check.Retries = req.Retries
+	check.UpdatedAt = time.Now()
+
+	if err := s.repo.UpdateServiceHealthCheck(ctx, check); err != nil {
+		return nil, fmt.Errorf("failed to update health check config: %w", err)
+	}
+	return check, nil
+}
+
 // ========== System Alerts ==========
 
 func (s *service) GetSystemAlerts(ctx context.Context, query AlertQuery) ([]SystemAlert, error) {
@@ -252,6 +318,49 @@ func (s *service) AcknowledgeAlert(ctx context.Context, id string, userID string
 
 func (s *service) GetDailyReport(ctx context.Context) (*SystemStatusSnapshot, error) {
 	return s.repo.GetLatestSnapshot(ctx, "daily")
+}
+
+const dailyReportListLimit = 30
+
+// ListDailyReports returns metadata for the most recent daily reports,
+// without their full content (#902).
+func (s *service) ListDailyReports(ctx context.Context) ([]DailyReportSummary, error) {
+	snapshots, err := s.repo.ListSnapshots(ctx, "daily", dailyReportListLimit)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list daily reports: %w", err)
+	}
+
+	reports := make([]DailyReportSummary, 0, len(snapshots))
+	for _, snapshot := range snapshots {
+		content, err := json.Marshal(snapshot)
+		if err != nil {
+			return nil, fmt.Errorf("failed to serialize daily report %s: %w", snapshot.ID, err)
+		}
+		reports = append(reports, DailyReportSummary{
+			ID:        snapshot.ID,
+			Date:      snapshot.SnapshotTime,
+			SizeBytes: len(content),
+			Status:    snapshot.OverallStatus,
+		})
+	}
+	return reports, nil
+}
+
+// GetDailyReportContent returns a downloadable filename and JSON content for
+// a single daily report (#902).
+func (s *service) GetDailyReportContent(ctx context.Context, id string) (string, []byte, error) {
+	snapshot, err := s.repo.GetSnapshotByID(ctx, id)
+	if err != nil {
+		return "", nil, err
+	}
+
+	content, err := json.MarshalIndent(snapshot, "", "  ")
+	if err != nil {
+		return "", nil, fmt.Errorf("failed to serialize daily report: %w", err)
+	}
+
+	filename := fmt.Sprintf("daily-report-%s.json", snapshot.SnapshotTime.Format("2006-01-02"))
+	return filename, content, nil
 }
 
 // ========== Dependencies ==========

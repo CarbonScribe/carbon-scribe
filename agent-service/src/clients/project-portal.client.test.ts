@@ -19,11 +19,13 @@ vi.mock("axios", async () => {
   };
 });
 
-const { projectPortalClient, classifyConfirmAlertError } =
+const { projectPortalClient, classifyConfirmAlertError, ProjectNotFoundError } =
   await import("./project-portal.client.js");
 const { env } = await import("../config/env.js");
 const { logger } = await import("../shared/logging/logger.js");
 const {
+  mockProject,
+  mockProjectResponseBody,
   mockMethodologiesResponseBody,
   mockMethodologies,
   mockConfirmAlertPayload,
@@ -48,6 +50,84 @@ function axiosError({
   }
   return err;
 }
+
+describe("projectPortalClient.getProject", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  beforeEach(() => {
+    getMock.mockReset();
+  });
+
+  it("returns the validated project and encodes the project ID in the request path", async () => {
+    getMock.mockResolvedValue({ data: mockProjectResponseBody });
+
+    const result = await projectPortalClient.getProject("proj/id?x");
+
+    expect(result).toEqual(mockProject);
+    expect(getMock).toHaveBeenCalledWith("/api/v1/projects/proj%2Fid%3Fx");
+  });
+
+  it("throws ProjectNotFoundError for a 404 without retrying", async () => {
+    getMock.mockRejectedValue(axiosError({ status: 404 }));
+
+    const error = await projectPortalClient
+      .getProject("missing-project")
+      .catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(ProjectNotFoundError);
+    expect(error).toMatchObject({ projectId: "missing-project" });
+    expect(getMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("logs and throws when the response does not match the project schema", async () => {
+    const errorSpy = vi.spyOn(logger, "error");
+    getMock.mockResolvedValue({
+      status: 200,
+      data: { id: "proj-fixture-1", name: "Incomplete" },
+    });
+
+    await expect(
+      projectPortalClient.getProject("proj-fixture-1"),
+    ).rejects.toThrow();
+
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        operation: "getProject",
+        event: "schema_validation_failed",
+        status: 200,
+        responseShape: {
+          type: "object",
+          keys: ["id", "name"],
+        },
+      }),
+      expect.any(String),
+    );
+  });
+
+  it("retries a 5xx response and succeeds", async () => {
+    getMock
+      .mockRejectedValueOnce(axiosError({ status: 503 }))
+      .mockResolvedValueOnce({ data: mockProjectResponseBody });
+
+    const result = await projectPortalClient.getProject("proj-fixture-1");
+
+    expect(result).toEqual(mockProject);
+    expect(getMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("returns the fixture without making an HTTP request in mock mode", async () => {
+    env.mockProjectPortal = true;
+    try {
+      const result = await projectPortalClient.getProject("proj-custom-99");
+
+      expect(result).toEqual(mockProject);
+      expect(getMock).not.toHaveBeenCalled();
+    } finally {
+      env.mockProjectPortal = false;
+    }
+  });
+});
 
 describe("projectPortalClient.getMethodologies", () => {
   beforeEach(() => {

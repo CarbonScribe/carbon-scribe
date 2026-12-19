@@ -1,4 +1,4 @@
-import { getAccessToken } from '@/lib/auth/token-storage'
+import { authorizedFetch } from '@/lib/api/authorizedFetch'
 
 export interface UploadProgress {
   bytesUploaded: number
@@ -83,17 +83,14 @@ async function uploadChunk(
   formData.append('fileName', file.name)
   Object.entries(metadata).forEach(([key, value]) => formData.append(key, value))
 
-  const token = getAccessToken()
-
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
     if (signal.aborted) throw new DOMException('Upload cancelled', 'AbortError')
 
     try {
-      const response = await fetch(url, {
+      const response = await authorizedFetch(url, {
         method: 'POST',
         headers: {
           'Content-Range': `bytes ${chunkStart}-${chunkEnd - 1}/${file.size}`,
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: formData,
         signal,

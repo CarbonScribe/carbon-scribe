@@ -15,6 +15,8 @@ type Repository interface {
 	GetCredit(ctx context.Context, creditID uuid.UUID) (*CarbonCredit, error)
 	ListProjectCredits(ctx context.Context, projectID uuid.UUID) ([]CarbonCredit, error)
 	CreateForwardSale(ctx context.Context, agreement *ForwardSaleAgreement) error
+	GetForwardSale(ctx context.Context, id uuid.UUID) (*ForwardSaleAgreement, error)
+	UpdateForwardSale(ctx context.Context, agreement *ForwardSaleAgreement) error
 	CreatePaymentTransaction(ctx context.Context, payment *PaymentTransaction) error
 	UpdatePaymentTransaction(ctx context.Context, payment *PaymentTransaction) error
 	FindPaymentByExternalID(ctx context.Context, externalID string) (*PaymentTransaction, error)
@@ -65,6 +67,18 @@ func (r *repository) ListProjectCredits(ctx context.Context, projectID uuid.UUID
 
 func (r *repository) CreateForwardSale(ctx context.Context, agreement *ForwardSaleAgreement) error {
 	return r.db.WithContext(ctx).Create(agreement).Error
+}
+
+func (r *repository) GetForwardSale(ctx context.Context, id uuid.UUID) (*ForwardSaleAgreement, error) {
+	var agreement ForwardSaleAgreement
+	if err := r.db.WithContext(ctx).Where("id = ?", id).First(&agreement).Error; err != nil {
+		return nil, err
+	}
+	return &agreement, nil
+}
+
+func (r *repository) UpdateForwardSale(ctx context.Context, agreement *ForwardSaleAgreement) error {
+	return r.db.WithContext(ctx).Save(agreement).Error
 }
 
 func (r *repository) CreatePaymentTransaction(ctx context.Context, payment *PaymentTransaction) error {

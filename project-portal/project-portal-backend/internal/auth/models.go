@@ -10,20 +10,20 @@ import (
 
 // User represents a user account in the system
 type User struct {
-	ID            string     `json:"id" gorm:"primaryKey;type:uuid;default:gen_random_uuid()"`
-	Email         string     `json:"email" gorm:"uniqueIndex;type:varchar(255);not null"`
-	PasswordHash  string     `json:"-" gorm:"type:varchar(255)"`
-	WalletAddress string     `json:"wallet_address,omitempty" gorm:"type:varchar(56);uniqueIndex:,where:wallet_address IS NOT NULL"`
-	FullName      string     `json:"full_name" gorm:"type:varchar(255)"`
-	Organization  string     `json:"organization" gorm:"type:varchar(255)"`
-	Role          string     `json:"role" gorm:"type:varchar(50);default:'farmer';index"`
-	EmailVerified        bool       `json:"email_verified" gorm:"default:false"`
-	IsActive             bool       `json:"is_active" gorm:"default:true"`
-	FailedLoginAttempts  int        `json:"failed_login_attempts" gorm:"default:0"`
-	LockedUntil          *time.Time `json:"locked_until,omitempty"`
-	LastLoginAt          *time.Time `json:"last_login_at,omitempty"`
-	CreatedAt            time.Time  `json:"created_at" gorm:"autoCreateTime"`
-	UpdatedAt            time.Time  `json:"updated_at" gorm:"autoUpdateTime"`
+	ID                  string     `json:"id" gorm:"primaryKey;type:uuid;default:gen_random_uuid()"`
+	Email               string     `json:"email" gorm:"uniqueIndex;type:varchar(255);not null"`
+	PasswordHash        string     `json:"-" gorm:"type:varchar(255)"`
+	WalletAddress       string     `json:"wallet_address,omitempty" gorm:"type:varchar(56);uniqueIndex:,where:wallet_address IS NOT NULL"`
+	FullName            string     `json:"full_name" gorm:"type:varchar(255)"`
+	Organization        string     `json:"organization" gorm:"type:varchar(255)"`
+	Role                string     `json:"role" gorm:"type:varchar(50);default:'farmer';index"`
+	EmailVerified       bool       `json:"email_verified" gorm:"default:false"`
+	IsActive            bool       `json:"is_active" gorm:"default:true"`
+	FailedLoginAttempts int        `json:"failed_login_attempts" gorm:"default:0"`
+	LockedUntil         *time.Time `json:"locked_until,omitempty"`
+	LastLoginAt         *time.Time `json:"last_login_at,omitempty"`
+	CreatedAt           time.Time  `json:"created_at" gorm:"autoCreateTime"`
+	UpdatedAt           time.Time  `json:"updated_at" gorm:"autoUpdateTime"`
 
 	// Relations
 	Sessions []UserSession `json:"-" gorm:"foreignKey:UserID;constraint:OnDelete:CASCADE"`
@@ -41,6 +41,14 @@ type UserSession struct {
 	ExpiresAt      time.Time `json:"expires_at" gorm:"not null;index"`
 	IsRevoked      bool      `json:"is_revoked" gorm:"default:false"`
 	CreatedAt      time.Time `json:"created_at" gorm:"autoCreateTime"`
+}
+
+// UsedRefreshToken records consumed refresh-token JTIs without storing the JTIs themselves.
+type UsedRefreshToken struct {
+	JTIHash   string      `json:"-" gorm:"primaryKey;type:varchar(64)"`
+	SessionID string      `json:"session_id" gorm:"type:uuid;not null;index"`
+	UsedAt    time.Time   `json:"used_at" gorm:"not null"`
+	Session   UserSession `json:"-" gorm:"foreignKey:SessionID;references:ID;constraint:OnDelete:CASCADE"`
 }
 
 // UserWallet represents a wallet associated with a user
@@ -119,7 +127,8 @@ type Claims struct {
 	Role          string      `json:"role"`
 	Permissions   Permissions `json:"permissions"`
 	WalletAddress string      `json:"wallet_address,omitempty"`
-	JTI           string      `json:"jti"`        // JWT ID for token tracking
+	JTI           string      `json:"jti"` // JWT ID for token tracking
+	SessionID     string      `json:"session_id,omitempty"`
 	TokenType     string      `json:"token_type"` // "access" or "refresh"
 	IssuedAt      int64       `json:"iat"`        // Issued at timestamp
 	ExpiresAt     int64       `json:"exp"`        // Expiration timestamp
@@ -211,7 +220,7 @@ type UserResponse struct {
 // TokenResponse represents a token response
 type TokenResponse struct {
 	AccessToken  string `json:"access_token"`
-	RefreshToken string `json:"refresh_token,omitempty"`
+	RefreshToken string `json:"refresh_token"`
 	ExpiresIn    int64  `json:"expires_in"`
 	TokenType    string `json:"token_type"`
 }

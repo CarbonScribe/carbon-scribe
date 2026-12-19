@@ -1,3 +1,4 @@
+import { validateApiBaseUrl, validateWebSocketBaseUrl } from '@/lib/config/apiUrl';
 import type { Comment } from '@/lib/store/collaboration/collaboration.types';
 
 type CommentEvent = {
@@ -21,10 +22,22 @@ let activeSubscription: CollaborationSocketSubscription | null = null;
 function getWebSocketUrl(projectId: string): string {
   const configuredUrl = process.env.NEXT_PUBLIC_COLLABORATION_WS_URL?.trim();
   if (configuredUrl) {
-    return `${configuredUrl.replace(/\/$/, '')}/${encodeURIComponent(projectId)}`;
+    const validated = validateWebSocketBaseUrl(configuredUrl, {
+      label: 'NEXT_PUBLIC_COLLABORATION_WS_URL',
+    });
+    return `${validated}/${encodeURIComponent(projectId)}`;
   }
 
-  const apiUrl = process.env.NEXT_PUBLIC_API_BASE_URL?.trim() || 'http://localhost:8080';
+  // As in axios.ts, the HTTPS requirement only applies to an actually
+  // configured value, not the unvalidated localhost dev fallback (#900).
+  const configuredApiBaseUrl = process.env.NEXT_PUBLIC_API_BASE_URL?.trim();
+  const apiUrl = validateApiBaseUrl(
+    configuredApiBaseUrl || 'http://localhost:8080',
+    {
+      label: 'NEXT_PUBLIC_API_BASE_URL',
+      ...(configuredApiBaseUrl ? {} : { isProduction: false }),
+    },
+  );
   const url = new URL(apiUrl);
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
   url.pathname = `${url.pathname.replace(/\/$/, '')}/collaboration/projects/${encodeURIComponent(projectId)}/comments`;

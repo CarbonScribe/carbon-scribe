@@ -260,7 +260,7 @@ export const createAuthSlice: StateCreator<StoreState, [], [], AuthSlice> = (set
 
         set((s) => ({
           token: refreshed.access_token,
-          refreshToken: refreshed.refresh_token ?? s.refreshToken,
+          refreshToken: refreshed.refresh_token,
           expiresIn: refreshed.expires_in,
           tokenType: refreshed.token_type ?? s.tokenType,
           isAuthenticated: true,

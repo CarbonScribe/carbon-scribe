@@ -8,6 +8,7 @@ import (
 	"carbon-scribe/project-portal/project-portal-backend/internal/monitoring"
 	"carbon-scribe/project-portal/project-portal-backend/internal/monitoring/analytics"
 	"carbon-scribe/project-portal/project-portal-backend/internal/monitoring/ingestion"
+	"carbon-scribe/project-portal/project-portal-backend/pkg/security"
 
 	"github.com/gin-gonic/gin"
 )
@@ -402,7 +403,16 @@ func RegisterMonitoringRoutes(r *gin.RouterGroup, handler *MonitoringHandler) {
 		monitoring.GET("/satellite", handler.ListSatelliteReadings)
 		monitoring.GET("/webhook", handler.ListWebhookReadings)
 		monitoring.GET("/iot", handler.ListIoTReadings)
-		monitoring.GET("/ndvi/tile/:z/:x/:y", handler.GetNDVITile)
+
+		ndviTiles := monitoring.Group("/ndvi/tile")
+		ndviTiles.Use(security.SecurityHeadersOverride(security.SecurityHeadersOverrideConfig{
+			CrossOriginResourcePolicy: "cross-origin",
+			ContentSecurityPolicy:     "default-src 'none'; img-src 'self'; frame-ancestors 'none'",
+		}))
+		{
+			ndviTiles.GET("/:z/:x/:y", handler.GetNDVITile)
+		}
+
 		monitoring.GET("/ndvi/timeseries/animation/:z/:x/:y", handler.GetNDVITimeSeriesAnimation)
 		monitoring.GET("/analytics/performance", handler.GetPerformanceBenchmark)
 		monitoring.GET("/analytics/trends", handler.GetTrends)

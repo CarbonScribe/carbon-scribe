@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"gorm.io/gorm"
 )
 
 // FakeCollaborationRepo is a mock implementation of the Repository interface for testing
@@ -25,6 +28,27 @@ type FakeCollaborationRepo struct {
 	Tasks       []Task
 	Resources   []SharedResource
 	Members     []EnrichedProjectMember // <-- add this for test control
+
+	// ProjectNotFound makes ProjectExists report false for every project,
+	// for exercising the 404-vs-403 distinction in membership checks.
+	ProjectNotFound bool
+	// NonMembers lists userIDs that GetMember/IsMember must treat as not
+	// belonging to any project, overriding the default synthesized member.
+	NonMembers map[string]bool
+	}
+
+	// ProjectExists reports whether a project exists. Defaults to true unless
+	// ProjectNotFound is set, since most tests don't register real projects.
+	func (f *FakeCollaborationRepo) ProjectExists(ctx context.Context, projectID string) (bool, error) {
+		return !f.ProjectNotFound, nil
+	}
+
+	// IsMember mirrors GetMember's not-found semantics without allocating a member.
+	func (f *FakeCollaborationRepo) IsMember(ctx context.Context, projectID, userID string) (bool, error) {
+		if f.NonMembers[userID] {
+			return false, nil
+		}
+		return true, nil
 	}
 
 	// GetEnrichedMember returns a fake enriched member for testing
@@ -50,6 +74,9 @@ func (f *FakeCollaborationRepo) AddMember(ctx context.Context, member *ProjectMe
 }
 
 func (f *FakeCollaborationRepo) GetMember(ctx context.Context, projectID, userID string) (*ProjectMember, error) {
+	if f.NonMembers[userID] {
+		return nil, gorm.ErrRecordNotFound
+	}
 	// For testing purposes, return a member with a role based on the userID
 	// This allows us to test permission scenarios
 	role := "viewer" // default
@@ -283,12 +310,29 @@ func (f *FakeCollaborationRepo) CreateComment(ctx context.Context, comment *Comm
 	defer f.mu.Unlock()
 
 	if comment.ID == "" {
-		comment.ID = "comment-1"
+		comment.ID = "comment-" + strconv.Itoa(len(f.Comments)+1)
 	}
 	clone := *comment
 	f.CreatedComment = &clone
 	f.Comments = append(f.Comments, clone)
 	return nil
+}
+
+// GetComment mirrors the repository's soft-delete-excludes semantics (#898).
+func (f *FakeCollaborationRepo) GetComment(ctx context.Context, commentID string) (*Comment, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+
+	for _, comment := range f.Comments {
+		if comment.ID == commentID {
+			if comment.DeletedAt.Valid {
+				return nil, errors.New("comment not found")
+			}
+			clone := comment
+			return &clone, nil
+		}
+	}
+	return nil, errors.New("comment not found")
 }
 
 func (f *FakeCollaborationRepo) ListComments(ctx context.Context, projectID string, limit, offset int) ([]Comment, error) {

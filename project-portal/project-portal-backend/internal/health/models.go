@@ -42,6 +42,7 @@ type ServiceHealthCheck struct {
 	// Scheduling
 	IntervalSeconds int `gorm:"type:integer;not null;default:60" json:"interval_seconds"`
 	TimeoutSeconds  int `gorm:"type:integer;not null;default:10" json:"timeout_seconds"`
+	Retries         int `gorm:"type:integer;not null;default:3" json:"retries"`
 
 	// Status
 	LastCheckTime       *time.Time `gorm:"type:timestamptz" json:"last_check_time"`
@@ -274,6 +275,14 @@ type CreateServiceHealthCheckRequest struct {
 	IsEnabled              bool           `json:"is_enabled"`
 }
 
+// UpdateHealthCheckConfigRequest represents the request to update a
+// service's health check configuration (#901).
+type UpdateHealthCheckConfigRequest struct {
+	IntervalSeconds int `json:"interval_seconds" binding:"required"`
+	TimeoutSeconds  int `json:"timeout_seconds" binding:"required"`
+	Retries         int `json:"retries"`
+}
+
 // AlertQuery represents query parameters for filtering alerts
 type AlertQuery struct {
 	Status      string    `form:"status"`
@@ -302,4 +311,13 @@ type ServiceUptime struct {
 type UptimeResponse struct {
 	Services  []ServiceUptime `json:"services"`
 	Timestamp time.Time       `json:"timestamp"`
+}
+
+// DailyReportSummary represents metadata for a single daily health report,
+// without its full content, for listing (#902).
+type DailyReportSummary struct {
+	ID        string    `json:"id"`
+	Date      time.Time `json:"date"`
+	SizeBytes int       `json:"size_bytes"`
+	Status    string    `json:"status"`
 }
