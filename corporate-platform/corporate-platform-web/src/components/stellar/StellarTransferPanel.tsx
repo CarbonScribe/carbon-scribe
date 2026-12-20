@@ -1,6 +1,6 @@
 'use client'
 
-import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { ChangeEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   AlertTriangle,
@@ -22,6 +22,12 @@ import {
   normalizeStatus,
 } from '@/lib/stellar/transfer-status'
 import { getStellarExplorerUrl } from '@/lib/stellar/explorer'
+import {
+  type RowError,
+  parseBatchTransferCsv,
+  validateBatchTransferJson,
+} from '@/lib/stellar/batchTransferValidation'
+import { readFileAsText } from '@/lib/utils/readFileAsText'
 
 interface StellarTransferPanelProps {
   client?: StellarApiClient
@@ -51,6 +57,12 @@ export default function StellarTransferPanel({
     toAddress: '',
   })
   const [batchText, setBatchText] = useState('')
+  const [batchFile, setBatchFile] = useState<File | null>(null)
+  const [showAdvancedJson, setShowAdvancedJson] = useState(false)
+  const [batchRowErrors, setBatchRowErrors] = useState<RowError[]>([])
+  const [batchSizeError, setBatchSizeError] = useState<string | null>(null)
+  const [batchReview, setBatchReview] = useState<InitiateTransferRequest[] | null>(null)
+  const batchFileInputRef = useRef<HTMLInputElement>(null)
   const [statusPurchaseId, setStatusPurchaseId] = useState('')
   const [historySearch, setHistorySearch] = useState('')
   const [historyStatus, setHistoryStatus] = useState('')
@@ -261,13 +273,59 @@ export default function StellarTransferPanel({
     }
   }
 
-  const submitBatch = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault()
+  const resetBatchValidation = () => {
+    setBatchRowErrors([])
+    setBatchSizeError(null)
+    setBatchReview(null)
+  }
+
+  const applyBatchValidation = (result: {
+    success: boolean
+    items: InitiateTransferRequest[]
+    rowErrors: RowError[]
+    sizeError?: string
+  }) => {
+    if (result.sizeError) {
+      setBatchSizeError(result.sizeError)
+      setBatchRowErrors([])
+      setBatchReview(null)
+      return
+    }
+    if (!result.success) {
+      setBatchRowErrors(result.rowErrors)
+      setBatchSizeError(null)
+      setBatchReview(null)
+      return
+    }
+    setBatchRowErrors([])
+    setBatchSizeError(null)
+    setBatchReview(result.items)
+  }
+
+  const onBatchFileSelected = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0] ?? null
+    setBatchFile(file)
+    resetBatchValidation()
+    if (!file) return
+    const text = await readFileAsText(file)
+    applyBatchValidation(parseBatchTransferCsv(text))
+  }
+
+  const onBatchTextChange = (value: string) => {
+    setBatchText(value)
+    resetBatchValidation()
+  }
+
+  const onPreviewBatchJson = () => {
+    applyBatchValidation(validateBatchTransferJson(batchText))
+  }
+
+  const onConfirmSubmitBatch = async () => {
+    if (!batchReview) return
     setIsSubmittingBatch(true)
     setError(null)
     try {
-      const parsed = JSON.parse(batchText) as InitiateTransferRequest[]
-      const submitted = (await client.batchTransfer({ transfers: parsed })).map(
+      const submitted = (await client.batchTransfer({ transfers: batchReview })).map(
         stampSubmission,
       )
       mergeRecords(submitted)
@@ -276,12 +334,23 @@ export default function StellarTransferPanel({
           .filter((record) => !isTerminalTransferState(record.status))
           .map((record) => record.purchaseId),
       )
+      resetBatchValidation()
+      setBatchText('')
+      setBatchFile(null)
+      if (batchFileInputRef.current) batchFileInputRef.current.value = ''
     } catch (reason) {
       setError(toErrorMessage(reason))
     } finally {
       setIsSubmittingBatch(false)
     }
   }
+
+  const batchSummary = useMemo(() => {
+    if (!batchReview) return null
+    const totalAmount = batchReview.reduce((sum, item) => sum + item.amount, 0)
+    const destinations = Array.from(new Set(batchReview.map((item) => item.toAddress)))
+    return { count: batchReview.length, totalAmount, destinations }
+  }, [batchReview])
 
   const fetchStatus = async () => {
     if (!statusPurchaseId.trim()) {
@@ -533,21 +602,79 @@ export default function StellarTransferPanel({
           )}
         </form>
 
-        <form onSubmit={submitBatch} className="space-y-3 rounded-xl border border-gray-200 dark:border-gray-800 p-4">
+        <div className="space-y-3 rounded-xl border border-gray-200 dark:border-gray-800 p-4">
           <div className="font-semibold text-gray-900 dark:text-white">Batch Transfers</div>
           <p className="text-xs text-gray-500 dark:text-gray-400">
-            Provide a JSON array using the single transfer payload shape.
+            Upload a CSV of transfers (up to 100 per batch), or use raw JSON as an advanced option.
           </p>
-          <textarea
-            value={batchText}
-            onChange={(event) => setBatchText(event.target.value)}
-            placeholder="[{&quot;purchaseId&quot;:&quot;order-101&quot;,&quot;companyId&quot;:&quot;corp_001&quot;,...}]"
-            className="w-full min-h-52 p-3 bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-lg text-sm font-mono"
+
+          <input
+            ref={batchFileInputRef}
+            type="file"
+            accept=".csv,text/csv"
+            onChange={(event) => void onBatchFileSelected(event)}
+            className="text-sm"
+            aria-label="Batch transfer CSV file"
           />
-          <button disabled={isSubmittingBatch} type="submit" className="corporate-btn-primary w-full py-2.5">
-            <Send size={16} className="mr-2" />
-            {isSubmittingBatch ? 'Sending Batch...' : 'Submit Batch Transfers'}
+
+          <button
+            type="button"
+            className="text-xs text-corporate-blue hover:underline"
+            onClick={() => setShowAdvancedJson((prev) => !prev)}
+          >
+            {showAdvancedJson ? 'Hide advanced JSON input' : 'Advanced: paste raw JSON instead'}
           </button>
+
+          {showAdvancedJson && (
+            <div className="space-y-2">
+              <textarea
+                value={batchText}
+                onChange={(event) => onBatchTextChange(event.target.value)}
+                placeholder="[{&quot;purchaseId&quot;:&quot;order-101&quot;,&quot;companyId&quot;:&quot;corp_001&quot;,...}]"
+                className="w-full min-h-52 p-3 bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-lg text-sm font-mono"
+              />
+              <button type="button" className="corporate-btn-secondary w-full py-2 text-sm" onClick={onPreviewBatchJson}>
+                Preview Batch
+              </button>
+            </div>
+          )}
+
+          {batchSizeError && (
+            <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700 dark:border-red-800 dark:bg-red-900/20 dark:text-red-300">
+              {batchSizeError}
+            </div>
+          )}
+
+          {batchRowErrors.length > 0 && (
+            <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700 dark:border-red-800 dark:bg-red-900/20 dark:text-red-300 space-y-1">
+              {batchRowErrors.map((rowError) => (
+                <div key={rowError.index}>
+                  {rowError.index >= 0 ? `Row ${rowError.index + 1}: ` : ''}
+                  {rowError.message}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {batchSummary && (
+            <div className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-sm text-blue-900 dark:border-blue-800 dark:bg-blue-900/20 dark:text-blue-200 space-y-1">
+              <div className="font-medium">Review before submitting</div>
+              <div>{batchSummary.count} transfer(s) · total amount {batchSummary.totalAmount.toLocaleString()}</div>
+              <div className="text-xs">
+                Destinations: {batchSummary.destinations.map((d) => `${d.slice(0, 6)}…${d.slice(-4)}`).join(', ')}
+              </div>
+              <button
+                type="button"
+                disabled={isSubmittingBatch}
+                onClick={() => void onConfirmSubmitBatch()}
+                className="corporate-btn-primary w-full py-2.5 mt-2"
+              >
+                <Send size={16} className="mr-2" />
+                {isSubmittingBatch ? 'Sending Batch...' : 'Confirm & Submit Batch'}
+              </button>
+            </div>
+          )}
+
           {awaitingBatch.length > 0 && (
             <AwaitingConfirmationNotice
               purchaseIds={awaitingBatch}
@@ -556,7 +683,7 @@ export default function StellarTransferPanel({
               withLocalState={withLocalState}
             />
           )}
-        </form>
+        </div>
       </div>
 
       <div className="rounded-xl border border-gray-200 dark:border-gray-800 p-4 space-y-3">
