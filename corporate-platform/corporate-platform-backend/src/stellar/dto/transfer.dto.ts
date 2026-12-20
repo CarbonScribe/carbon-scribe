@@ -1,12 +1,19 @@
-import { Transform } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
+  ArrayMaxSize,
+  ArrayMinSize,
+  IsArray,
   IsIn,
   IsInt,
   IsISO8601,
   IsOptional,
   IsString,
   Min,
+  ValidateNested,
 } from 'class-validator';
+
+/** Batches larger than this must be split — kept in sync with the frontend's MAX_BATCH_SIZE. */
+export const MAX_BATCH_TRANSFER_SIZE = 100;
 
 export class InitiateTransferDto {
   @IsString()
@@ -33,6 +40,11 @@ export class InitiateTransferDto {
 }
 
 export class BatchTransferDto {
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(MAX_BATCH_TRANSFER_SIZE)
+  @ValidateNested({ each: true })
+  @Type(() => InitiateTransferDto)
   transfers: InitiateTransferDto[];
 }
 
