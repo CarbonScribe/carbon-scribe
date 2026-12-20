@@ -14,6 +14,7 @@ import { authorizedFetch } from '@/lib/api/authorizedFetch'
 import { retirementBatchService } from '@/services/retirement-batch.service'
 import { retirementService } from '@/services/retirement.service'
 import { buildBatchCsvTemplate, buildBatchItemRows, buildFailedItemsCsv, parseBatchCsv } from '@/lib/retirement/batchCsv'
+import { readFileAsText } from '@/lib/utils/readFileAsText'
 import type { BatchItemRow, BatchRetirement, BatchStatus } from '@/types/retirement-batch'
 
 const STATUS_LABELS: Record<BatchStatus, string> = {
@@ -30,15 +31,6 @@ const STATUS_CLASSES: Record<BatchStatus, string> = {
   completed: 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-300',
   partially_failed: 'bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300',
   failed: 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-300',
-}
-
-function readFileAsText(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => resolve(String(reader.result ?? ''))
-    reader.onerror = () => reject(reader.error)
-    reader.readAsText(file)
-  })
 }
 
 function downloadTextFile(filename: string, content: string, mime = 'text/csv') {
