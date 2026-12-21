@@ -3,7 +3,11 @@ import type { BetaMessage } from "@anthropic-ai/sdk/resources/beta.js";
 import { z } from "zod";
 import { env } from "../../config/env.js";
 import { anthropic, DEFAULT_MODEL } from "../../llm/client.js";
-import { classifyAnthropicError, ErrorCategory } from "../../llm/errors.js";
+import {
+  classifyAnthropicError,
+  ErrorCategory,
+  LlmUnavailableError,
+} from "../../llm/errors.js";
 import { runWithTokenBudget } from "../../llm/budget.js";
 import {
   auditLog,
@@ -134,13 +138,19 @@ export async function runAlertTriageAgent(
       budgetResult.error,
       "Alert-triage agent",
     );
-    return failRun(
+    const failed = await failRun(
       req,
       extractToolCalls(),
       classified.message,
       cumulativeTokens,
       classified,
     );
+    // The circuit breaker opened mid-run (#934): surface it as 503 +
+    // Retry-After rather than a generic failed run.
+    if (budgetResult.error instanceof LlmUnavailableError) {
+      throw budgetResult.error;
+    }
+    return failed;
   }
 
   if (budgetResult.budgetExceeded) {
