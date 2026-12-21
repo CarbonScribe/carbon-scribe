@@ -1,0 +1,39 @@
+# Optional autoscaling. Enabled by the production overlay; add this
+# component to any other overlay to enable it there.
+#
+# Agent runs mostly wait on the Anthropic API, so CPU is a weak signal of
+# load. These targets are a conservative starting point: tune them from
+# observed usage (see LOAD_TESTING.md).
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: agent-service
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: agent-service
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80
+  behavior:
+    scaleDown:
+      # Agent runs last up to 2 minutes: scale down slowly so pods aren't
+      # removed while busy.
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 120

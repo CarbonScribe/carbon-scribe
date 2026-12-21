@@ -44,7 +44,9 @@ docker run --rm -p 4500:4500 \
   carbon-scribe-agent-service:local
 ```
 
-The image runs as a non-root user, forwards SIGTERM to Node, and includes migrations. Run migrations separately or let startup apply them:
+The image runs as a non-root user (UID/GID 10001), forwards SIGTERM to Node, and includes migrations.
+
+To deploy to Kubernetes, use the Kustomize manifests in [`k8s/`](k8s/README.md). There is a base plus staging and production overlays, with probes, secrets, a hardened security context and shutdown timing already set. Run migrations separately or let startup apply them:
 
 ```bash
 node dist/shared/audit/audit-log.migrate.js
