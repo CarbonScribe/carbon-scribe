@@ -1,4 +1,4 @@
-import { getAccessToken } from '@/lib/auth/token-storage';
+import { authorizedFetch } from '@/lib/api/authorizedFetch';
 import { apiUrl } from '@/lib/api/api-url';
 import { ApiResponse, apiClient } from './api-client';
 import { chunkedUpload } from '@/lib/utils/chunkedUpload';
@@ -30,11 +30,6 @@ class IpfsService {
     };
   }
 
-  private getAuthToken(): string | null {
-    if (typeof window === 'undefined') return null;
-    return getAccessToken();
-  }
-
   async uploadDocument(
     file: File,
     metadata: Record<string, unknown>,
@@ -48,12 +43,8 @@ class IpfsService {
         }
       });
 
-      const token = this.getAuthToken();
-      const response = await fetch(apiUrl('/ipfs/upload'), {
+      const response = await authorizedFetch(apiUrl('/ipfs/upload'), {
         method: 'POST',
-        headers: {
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
         body: formData,
       });
 

@@ -6,6 +6,7 @@ import { PrismaService } from '../../shared/database/prisma.service';
 import { AvailabilityService } from '../../credit/services/availability.service';
 import { InMemoryPrisma } from '../../credit/testing/in-memory-prisma';
 import { AvailabilityChangeType } from '../../credit/interfaces/availability.interface';
+import { RetirementChainRecorderService } from './retirement-chain-recorder.service';
 
 describe('InstantRetirementService', () => {
   let service: InstantRetirementService;
@@ -18,11 +19,30 @@ describe('InstantRetirementService', () => {
     status: 'available',
   };
 
+  // Simulation gate/outcome recording is covered on its own in
+  // retirement-chain-recorder.service.spec.ts — these tests only care about
+  // the inventory-safety behaviour, so the chain recorder is a simple double
+  // that behaves like an unconfigured (simulate-mode) signing provider.
+  const chainRecorder = {
+    assertSimulationAllowed: jest.fn(),
+    initialChainFields: jest
+      .fn()
+      .mockReturnValue({ chainStatus: 'simulated', isSimulated: true }),
+    recordOutcome: jest.fn().mockResolvedValue(undefined),
+  };
+
   async function build(
     credits = [CREDIT],
     reservations: any[] = [],
   ): Promise<void> {
     store = new InMemoryPrisma(credits, reservations);
+    jest.resetAllMocks();
+    chainRecorder.assertSimulationAllowed.mockImplementation(() => undefined);
+    chainRecorder.initialChainFields.mockReturnValue({
+      chainStatus: 'simulated',
+      isSimulated: true,
+    });
+    chainRecorder.recordOutcome.mockResolvedValue(undefined);
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -30,6 +50,7 @@ describe('InstantRetirementService', () => {
         ValidationService,
         AvailabilityService,
         { provide: PrismaService, useValue: store },
+        { provide: RetirementChainRecorderService, useValue: chainRecorder },
       ],
     }).compile();
 
@@ -158,5 +179,52 @@ describe('InstantRetirementService', () => {
     expect((second as PromiseRejectedResult).reason).toBeInstanceOf(
       ConflictException,
     );
+  });
+
+  // #915
+  describe('on-chain recording', () => {
+    it('refuses to retire when the chain recorder blocks simulated retirements', async () => {
+      chainRecorder.assertSimulationAllowed.mockImplementation(() => {
+        throw new Error('simulated retirements are not permitted');
+      });
+
+      await expect(service.retire('comp1', 'user1', dto())).rejects.toThrow(
+        'simulated retirements are not permitted',
+      );
+      expect(store.retirements).toHaveLength(0);
+    });
+
+    it('writes the chain recorder-provided fields onto the retirement record, never a fabricated hash', async () => {
+      await service.retire('comp1', 'user1', dto());
+
+      expect(store.retirements[0]).toEqual(
+        expect.objectContaining({
+          chainStatus: 'simulated',
+          isSimulated: true,
+        }),
+      );
+      expect(store.retirements[0].transactionHash).toBeUndefined();
+    });
+
+    it('uses the credit real price, not a hardcoded mock', async () => {
+      await build([{ ...CREDIT, pricePerTon: 12.5 } as any]);
+
+      await service.retire('comp1', 'user1', dto());
+
+      expect(store.retirements[0].priceAtRetirement).toBe(12.5);
+    });
+
+    it('records the on-chain outcome after the inventory transaction commits', async () => {
+      const result = await service.retire('comp1', 'user1', dto({ amount: 7 }));
+
+      expect(chainRecorder.recordOutcome).toHaveBeenCalledWith({
+        retirementId: result.id,
+        companyId: 'comp1',
+        userId: 'user1',
+        creditId: 'cred1',
+        amount: 7,
+        purpose: 'scope1',
+      });
+    });
   });
 });

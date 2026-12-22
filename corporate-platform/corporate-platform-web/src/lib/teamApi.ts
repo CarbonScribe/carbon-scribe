@@ -3,7 +3,7 @@
  * All requests include the JWT from localStorage (key: "access_token").
  */
 
-import { getAccessToken } from '@/lib/auth/token-storage';
+import { authorizedFetch } from '@/lib/api/authorizedFetch';
 import { apiUrl } from '@/lib/api/api-url';
 import type {
   TeamMember,
@@ -18,17 +18,11 @@ import type {
 
 const TEAM_BASE = apiUrl('/team')
 
-function getAuthHeaders(): HeadersInit {
-  const token =
-    getAccessToken()
-  return {
-    'Content-Type': 'application/json',
-    ...(token ? { Authorization: `Bearer ${token}` } : {}),
-  }
-}
-
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, { ...init, headers: getAuthHeaders() })
+  const res = await authorizedFetch(url, {
+    ...init,
+    headers: { 'Content-Type': 'application/json', ...init?.headers },
+  })
   if (!res.ok) {
     const body = await res.json().catch(() => ({}))
     throw new Error(body?.message ?? `Request failed: ${res.status}`)

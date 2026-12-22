@@ -1,10 +1,13 @@
 package health
 
 import (
+	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 // Handler handles HTTP requests for the health module
@@ -35,12 +38,18 @@ func (h *Handler) RegisterRoutes(router *gin.RouterGroup) {
 		// Checks
 		health.POST("/checks", h.CreateServiceHealthCheck)
 
+		// Health check configuration (#901)
+		health.GET("/services/:serviceId/config", h.GetHealthCheckConfig)
+		health.PUT("/services/:serviceId/config", h.UpdateHealthCheckConfig)
+
 		// Alerts
 		health.GET("/alerts", h.GetSystemAlerts)
 		health.POST("/alerts/:id/acknowledge", h.AcknowledgeAlert)
 
 		// Reports
 		health.GET("/reports/daily", h.GetDailyReport)
+		health.GET("/reports/daily/list", h.ListDailyReports)
+		health.GET("/reports/daily/:id/download", h.DownloadDailyReport)
 
 		// Dependencies
 		health.GET("/dependencies", h.GetDependencies)
@@ -190,6 +199,61 @@ func (h *Handler) CreateServiceHealthCheck(c *gin.Context) {
 	c.JSON(http.StatusCreated, check)
 }
 
+// GetHealthCheckConfig returns a service's health check configuration
+// @Summary Get a service's health check configuration
+// @Description Get the interval, timeout and retry configuration for a service, creating defaults on first access
+// @Tags health
+// @Produce json
+// @Param serviceId path string true "Service ID"
+// @Success 200 {object} ServiceHealthCheck
+// @Failure 500 {object} ErrorResponse
+// @Router /api/v1/health/services/{serviceId}/config [get]
+func (h *Handler) GetHealthCheckConfig(c *gin.Context) {
+	serviceID := c.Param("serviceId")
+
+	config, err := h.service.GetHealthCheckConfig(c.Request.Context(), serviceID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, config)
+}
+
+// UpdateHealthCheckConfig updates a service's health check configuration
+// @Summary Update a service's health check configuration
+// @Description Validate and persist the interval, timeout and retry configuration for a service
+// @Tags health
+// @Accept json
+// @Produce json
+// @Param serviceId path string true "Service ID"
+// @Param request body UpdateHealthCheckConfigRequest true "Health check configuration"
+// @Success 200 {object} ServiceHealthCheck
+// @Failure 400 {object} ErrorResponse
+// @Failure 500 {object} ErrorResponse
+// @Router /api/v1/health/services/{serviceId}/config [put]
+func (h *Handler) UpdateHealthCheckConfig(c *gin.Context) {
+	serviceID := c.Param("serviceId")
+
+	var req UpdateHealthCheckConfigRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	config, err := h.service.UpdateHealthCheckConfig(c.Request.Context(), serviceID, req)
+	if err != nil {
+		if errors.Is(err, ErrInvalidHealthCheckConfig) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, config)
+}
+
 // ========== System Alerts ==========
 
 // GetSystemAlerts queries system alerts
@@ -276,6 +340,51 @@ func (h *Handler) GetDailyReport(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, report)
+}
+
+// ListDailyReports returns metadata for the most recent daily reports
+// @Summary List daily health reports
+// @Description Get metadata (date, size, status) for the most recent daily system health snapshots
+// @Tags health
+// @Produce json
+// @Success 200 {array} DailyReportSummary
+// @Failure 500 {object} ErrorResponse
+// @Router /api/v1/health/reports/daily/list [get]
+func (h *Handler) ListDailyReports(c *gin.Context) {
+	reports, err := h.service.ListDailyReports(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, reports)
+}
+
+// DownloadDailyReport streams a single daily report's content as a file
+// @Summary Download a daily health report
+// @Description Download the full content of a daily system health snapshot as a JSON file
+// @Tags health
+// @Produce json
+// @Param id path string true "Report ID"
+// @Success 200 {file} file
+// @Failure 404 {object} ErrorResponse
+// @Failure 500 {object} ErrorResponse
+// @Router /api/v1/health/reports/daily/{id}/download [get]
+func (h *Handler) DownloadDailyReport(c *gin.Context) {
+	id := c.Param("id")
+
+	filename, content, err := h.service.GetDailyReportContent(c.Request.Context(), id)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "daily report not found"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
+	c.Data(http.StatusOK, "application/json", content)
 }
 
 // ========== Dependencies ==========

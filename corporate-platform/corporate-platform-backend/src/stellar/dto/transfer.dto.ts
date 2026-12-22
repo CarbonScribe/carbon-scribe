@@ -14,7 +14,7 @@ import {
 
 export const DEFAULT_MAX_BATCH_TRANSFERS = 100;
 
-function getMaxBatchTransfers(): number {
+function getMaxBatchTransferSize(): number {
   const configuredLimit = process.env.MAX_BATCH_TRANSFERS;
   if (configuredLimit === undefined) {
     return DEFAULT_MAX_BATCH_TRANSFERS;
@@ -28,7 +28,8 @@ function getMaxBatchTransfers(): number {
   return limit;
 }
 
-export const MAX_BATCH_TRANSFERS = getMaxBatchTransfers();
+/** Batches larger than this must be split. Keep the default in sync with the frontend. */
+export const MAX_BATCH_TRANSFER_SIZE = getMaxBatchTransferSize();
 
 export class InitiateTransferDto {
   @IsString()
@@ -57,7 +58,7 @@ export class InitiateTransferDto {
 export class BatchTransferDto {
   @IsArray()
   @ArrayMinSize(1)
-  @ArrayMaxSize(MAX_BATCH_TRANSFERS)
+  @ArrayMaxSize(MAX_BATCH_TRANSFER_SIZE)
   @ValidateNested({ each: true })
   @Type(() => InitiateTransferDto)
   transfers: InitiateTransferDto[];

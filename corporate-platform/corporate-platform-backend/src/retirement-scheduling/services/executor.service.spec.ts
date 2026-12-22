@@ -129,8 +129,20 @@ describe('ExecutorService', () => {
 
   afterEach(() => jest.restoreAllMocks());
 
+  const chainRecorder = {
+    assertSimulationAllowed: jest.fn(),
+    initialChainFields: jest
+      .fn()
+      .mockReturnValue({ chainStatus: 'simulated', isSimulated: true }),
+    recordOutcome: jest.fn().mockResolvedValue(undefined),
+  };
+
   const newInstance = () =>
-    new ExecutorService(prisma as any, scheduleService as any);
+    new ExecutorService(
+      prisma as any,
+      scheduleService as any,
+      chainRecorder as any,
+    );
 
   it('identifies and executes only due schedules', async () => {
     prisma.schedules.set(
@@ -361,6 +373,100 @@ describe('ExecutorService', () => {
     expect(logSpy).toHaveBeenCalledWith(
       expect.stringContaining('retirement-schedule-paused'),
     );
+  });
+});
+
+// #915 — exercises the real performRetirement, which the suite above
+// deliberately mocks out at the prototype level for its own scheduling tests.
+describe('ExecutorService on-chain recording', () => {
+  function buildPrismaWithCredits(credits: any[]) {
+    const prisma = createFakePrisma() as any;
+    prisma.credit = {
+      findMany: jest.fn(async () => credits.map((c) => ({ ...c }))),
+      update: jest.fn(async ({ where, data }: any) => {
+        const credit = credits.find((c) => c.id === where.id);
+        if ('decrement' in (data.availableAmount ?? {})) {
+          credit.availableAmount -= data.availableAmount.decrement;
+        }
+        return { ...credit };
+      }),
+    };
+    prisma.retirement = {
+      create: jest.fn(async ({ data }: any) => ({ id: 'ret_1', ...data })),
+    };
+    prisma.$transaction = jest.fn(async (fn: any) => fn(prisma));
+    return prisma;
+  }
+
+  const chainRecorder = {
+    assertSimulationAllowed: jest.fn(),
+    initialChainFields: jest
+      .fn()
+      .mockReturnValue({ chainStatus: 'simulated', isSimulated: true }),
+    recordOutcome: jest.fn().mockResolvedValue(undefined),
+  };
+
+  const schedule = {
+    companyId: 'c1',
+    createdBy: 'u1',
+    amount: 5,
+    purpose: 'scope1',
+    name: 'Monthly offset',
+    creditSelection: 'any',
+  };
+
+  beforeEach(() => jest.clearAllMocks());
+
+  it('refuses to retire when the chain recorder blocks simulated retirements', async () => {
+    const prisma = buildPrismaWithCredits([
+      { id: 'cr1', availableAmount: 10, pricePerTon: 7 },
+    ]);
+    chainRecorder.assertSimulationAllowed.mockImplementation(() => {
+      throw new Error('simulated retirements are not permitted');
+    });
+    const service = new ExecutorService(
+      prisma,
+      scheduleService as any,
+      chainRecorder as any,
+    );
+
+    await expect(
+      (service as any).performRetirement(schedule),
+    ).rejects.toThrow('simulated retirements are not permitted');
+    expect(prisma.retirement.create).not.toHaveBeenCalled();
+  });
+
+  it('uses the real credit price and chain recorder fields, never a fabricated hash', async () => {
+    const prisma = buildPrismaWithCredits([
+      { id: 'cr1', availableAmount: 10, pricePerTon: 7 },
+    ]);
+    chainRecorder.assertSimulationAllowed.mockImplementation(() => undefined);
+    const service = new ExecutorService(
+      prisma,
+      scheduleService as any,
+      chainRecorder as any,
+    );
+
+    await (service as any).performRetirement(schedule);
+
+    expect(prisma.retirement.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        priceAtRetirement: 7,
+        chainStatus: 'simulated',
+        isSimulated: true,
+      }),
+    });
+    expect(
+      prisma.retirement.create.mock.calls[0][0].data.transactionHash,
+    ).toBeUndefined();
+    expect(chainRecorder.recordOutcome).toHaveBeenCalledWith({
+      retirementId: 'ret_1',
+      companyId: 'c1',
+      userId: 'u1',
+      creditId: 'cr1',
+      amount: 5,
+      purpose: 'scope1',
+    });
   });
 });
 

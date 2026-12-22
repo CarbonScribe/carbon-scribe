@@ -522,6 +522,7 @@ export default function TeamPage() {
       {modal?.type === 'editMember' && (
         <EditMemberModal
           member={modal.member}
+          members={members}
           roles={roles}
           onClose={() => setModal(null)}
           onUpdate={async (id, payload) => {

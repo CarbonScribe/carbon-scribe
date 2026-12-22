@@ -10,12 +10,14 @@ import {
   BatchRetirementItem,
 } from '../interfaces/batch-job.interface';
 import { ValidationService } from '../../retirement/services/validation.service';
+import { RetirementChainRecorderService } from '../../retirement/services/retirement-chain-recorder.service';
 
 @Injectable()
 export class BatchService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly validationService: ValidationService,
+    private readonly chainRecorder: RetirementChainRecorderService,
   ) {}
 
   async createBatch(
@@ -97,6 +99,10 @@ export class BatchService {
   }
 
   async processBatch(id: string): Promise<BatchExecutionResult> {
+    // Production refuses a simulated retirement unless explicitly allowed
+    // (#915) — fail before touching any item's inventory.
+    this.chainRecorder.assertSimulationAllowed();
+
     const prisma = this.prisma as any;
 
     const batch = (await prisma.batchRetirement.findUnique({
@@ -129,7 +135,7 @@ export class BatchService {
 
         const retirement = await (this.prisma as any).$transaction(
           async (tx: any) => {
-            await tx.credit.update({
+            const credit = await tx.credit.update({
               where: { id: item.creditId },
               data: { availableAmount: { decrement: item.amount } },
             });
@@ -143,15 +149,23 @@ export class BatchService {
                 purpose: item.purpose,
                 purposeDetails:
                   item.purposeDetails || `Batch retirement: ${batch.name}`,
-                priceAtRetirement: 10,
-                transactionHash: `tx_${Math.random().toString(36).slice(2, 10)}`,
-                transactionUrl:
-                  'https://stellar.expert/explorer/testnet/tx/...',
-                verifiedAt: new Date(),
+                priceAtRetirement: credit?.pricePerTon ?? 0,
+                ...this.chainRecorder.initialChainFields(),
               },
             });
           },
         );
+
+        // Outside the transaction — inventory is already committed, so a
+        // slow or failed chain call never blocks the next item (#915).
+        await this.chainRecorder.recordOutcome({
+          retirementId: retirement.id,
+          companyId: batch.companyId,
+          userId: batch.createdBy,
+          creditId: item.creditId,
+          amount: item.amount,
+          purpose: item.purpose,
+        });
 
         retirementIds.push(retirement.id);
       } catch (error) {
@@ -178,7 +192,7 @@ export class BatchService {
       errors.length === 0
         ? 'completed'
         : retirementIds.length > 0
-          ? 'completed'
+          ? 'partially_failed'
           : 'failed';
 
     await prisma.batchRetirement.update({

@@ -1,5 +1,5 @@
-import { getAccessToken } from '@/lib/auth/token-storage';
 import { authApiClient } from '@/lib/api/auth-http';
+import { authorizedFetch } from '@/lib/api/authorizedFetch';
 import { apiUrl } from '@/lib/api/api-url';
 import type {
   AuditEventResponse,
@@ -121,14 +121,7 @@ export async function exportAuditEvents(
   const queryString = queryParams.toString();
   const path = queryString ? `${AUDIT_PREFIX}/export?${queryString}` : `${AUDIT_PREFIX}/export`;
 
-  const token = getAccessToken();
-
-  const response = await fetch(apiUrl(path), {
-    method: 'GET',
-    headers: {
-      Authorization: `Bearer ${token}`,
-    },
-  });
+  const response = await authorizedFetch(apiUrl(path), { method: 'GET' });
 
   if (!response.ok) {
     throw new Error('Failed to export audit events');
