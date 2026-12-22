@@ -8,6 +8,11 @@ import { Request } from 'express';
 import { SecurityService } from '../security.service';
 import { JwtPayload } from '../../auth/interfaces/jwt-payload.interface';
 import { SecurityEvents } from '../constants/security-events.constants';
+import {
+  firstHeaderValue,
+  matchBypassTokenIndex,
+  parseBypassTokenList,
+} from '../utils/secure-token.util';
 
 @Injectable()
 export class IpWhitelistGuard implements CanActivate {
@@ -19,15 +24,34 @@ export class IpWhitelistGuard implements CanActivate {
 
     const user = request.user as JwtPayload | undefined;
     const companyId = user?.companyId ?? null;
-    const clientIp =
-      (request.headers['x-forwarded-for'] as string) || (request.ip as string);
+    // request.ip is resolved by Express through the configured `trust
+    // proxy` setting — never read x-forwarded-for directly, since clients
+    // can spoof it (#918).
+    const clientIp = request.ip ?? '';
 
-    const overrideToken = process.env.ADMIN_SECURITY_OVERRIDE_TOKEN;
-    const adminOverride =
-      request.headers['x-admin-override'] &&
-      request.headers['x-admin-override'] === overrideToken;
+    const overrideTokens = parseBypassTokenList(
+      process.env.ADMIN_SECURITY_OVERRIDE_TOKEN,
+    );
+    const providedToken = firstHeaderValue(
+      request.headers['x-admin-override'],
+    );
+    const tokenIndex = matchBypassTokenIndex(providedToken, overrideTokens);
 
-    if (adminOverride) {
+    if (tokenIndex >= 0) {
+      await this.securityService.logEvent({
+        eventType: SecurityEvents.IpAdminOverrideUsed,
+        companyId: companyId ?? undefined,
+        userId: user?.sub,
+        ipAddress: clientIp,
+        userAgent: request.headers['user-agent'] as string,
+        resource: request.originalUrl || request.url,
+        method: request.method,
+        details: {
+          tokenId: `admin-security-override#${tokenIndex}`,
+          tokenIndex,
+        },
+        status: 'success',
+      });
       return true;
     }
 

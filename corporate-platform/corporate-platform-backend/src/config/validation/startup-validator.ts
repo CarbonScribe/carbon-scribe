@@ -4,6 +4,10 @@ import { ConfigService } from '../config.service';
 import { PlaceholderDetector } from './placeholder-detector';
 import { ServiceValidator } from './service-validator';
 import {
+  BYPASS_TOKEN_ENV_VARS,
+  validateBypassTokenEnv,
+} from '../../security/utils/secure-token.util';
+import {
   StartupValidationResult,
   ServiceConnectivityResult,
 } from './validation.types';
@@ -404,6 +408,15 @@ export class StartupValidator implements OnModuleInit {
           'IPFS_GATEWAY not configured (using default Pinata gateway)',
         );
       }
+    }
+
+    // === BYPASS TOKENS ===
+    // Admin override / tenant bypass tokens are bearer credentials.
+    // Every configured token (comma-separated list) must be at least
+    // 32 bytes — checked in all environments, like CORS_ORIGINS, since a
+    // weak bypass token is a critical exposure everywhere (#918).
+    for (const envName of BYPASS_TOKEN_ENV_VARS) {
+      errors.push(...validateBypassTokenEnv(envName, process.env[envName]));
     }
 
     // === CORS Origins ===
