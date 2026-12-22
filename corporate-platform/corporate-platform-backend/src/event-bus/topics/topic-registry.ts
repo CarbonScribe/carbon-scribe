@@ -43,6 +43,12 @@ export const TOPIC_REGISTRY: Record<string, TopicConfig> = {
     retentionMs: 259200000, // 3 days
     description: 'Marketplace activity',
   },
+  AUCTION_EVENTS: {
+    name: 'auction.events',
+    numPartitions: 3,
+    retentionMs: 604800000, // 7 days
+    description: 'Auction lifecycle events',
+  },
   BLOCKCHAIN_EVENTS: {
     name: 'blockchain.events',
     numPartitions: 3,
