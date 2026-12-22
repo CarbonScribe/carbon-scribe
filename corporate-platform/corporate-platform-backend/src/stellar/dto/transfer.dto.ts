@@ -1,12 +1,34 @@
-import { Transform } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
+  ArrayMaxSize,
+  ArrayMinSize,
+  IsArray,
   IsIn,
   IsInt,
   IsISO8601,
   IsOptional,
   IsString,
   Min,
+  ValidateNested,
 } from 'class-validator';
+
+export const DEFAULT_MAX_BATCH_TRANSFERS = 100;
+
+function getMaxBatchTransfers(): number {
+  const configuredLimit = process.env.MAX_BATCH_TRANSFERS;
+  if (configuredLimit === undefined) {
+    return DEFAULT_MAX_BATCH_TRANSFERS;
+  }
+
+  const limit = Number(configuredLimit);
+  if (!Number.isSafeInteger(limit) || limit < 1) {
+    throw new Error('MAX_BATCH_TRANSFERS must be a positive safe integer');
+  }
+
+  return limit;
+}
+
+export const MAX_BATCH_TRANSFERS = getMaxBatchTransfers();
 
 export class InitiateTransferDto {
   @IsString()
@@ -33,6 +55,11 @@ export class InitiateTransferDto {
 }
 
 export class BatchTransferDto {
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(MAX_BATCH_TRANSFERS)
+  @ValidateNested({ each: true })
+  @Type(() => InitiateTransferDto)
   transfers: InitiateTransferDto[];
 }
 
