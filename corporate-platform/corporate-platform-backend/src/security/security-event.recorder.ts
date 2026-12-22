@@ -3,7 +3,6 @@ import * as https from 'https';
 import { PrismaService } from '../shared/database/prisma.service';
 import {
   EventSeverityMap,
-  SecurityEvents,
   SecuritySeverity,
 } from './constants/security-events.constants';
 import { SecurityEventInput } from './interfaces/security-event.interface';
