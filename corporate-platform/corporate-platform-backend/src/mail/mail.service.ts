@@ -59,6 +59,28 @@ export class MailService {
     );
   }
 
+  async sendAuctionSettledEmail(
+    to: string,
+    details: { quantity: number; projectName: string; orderNumber: string },
+  ): Promise<void> {
+    const subject = 'Your auction win has settled';
+    const text =
+      `${details.quantity} credits from "${details.projectName}" are now in ` +
+      `your portfolio. Order: ${details.orderNumber}.`;
+
+    if (!this.transporter) {
+      this.logger.warn(`[dev] Auction settlement email for ${to}: ${text}`);
+      return;
+    }
+
+    await this.transporter.sendMail({
+      from: this.fromAddress,
+      to,
+      subject,
+      text,
+    });
+  }
+
   async sendPasswordResetEmail(to: string, resetLink: string): Promise<void> {
     const subject = 'Reset your CarbonScribe password';
     const text =

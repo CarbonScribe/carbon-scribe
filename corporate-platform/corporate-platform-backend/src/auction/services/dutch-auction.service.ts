@@ -12,14 +12,15 @@ export class DutchAuctionService {
    * @returns The calculated price at the current time
    */
   calculateCurrentPrice(auction: Auction, now = new Date()): number {
-
     // If auction hasn't started, return start price
     if (now < auction.startTime) {
       return auction.startPrice;
     }
 
     // If auction has ended or settled, return its last recorded price or currentPrice
-    if (['ended', 'settled', 'cancelled'].includes(auction.status)) {
+    if (
+      ['ended', 'settling', 'settled', 'cancelled'].includes(auction.status)
+    ) {
       return auction.currentPrice;
     }
 

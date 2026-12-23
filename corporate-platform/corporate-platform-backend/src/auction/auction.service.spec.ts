@@ -93,8 +93,8 @@ describe('AuctionService (Integration setup)', () => {
         id: 'a1',
         status: 'settled',
       });
-      const result = await service.settleAuction('a1');
-      expect(settlementService.settleAuction).toHaveBeenCalledWith('a1');
+      const result = await service.settleAuction('a1', 'co1');
+      expect(settlementService.settleAuction).toHaveBeenCalledWith('a1', 'co1');
       expect(result.status).toBe('settled');
     });
   });

@@ -426,6 +426,33 @@ export const notificationSentSchema = baseEventSchema.keys({
 });
 
 // ============================================================================
+// Auction Event Schemas
+// ============================================================================
+
+export const auctionBidSettledSchema = baseEventSchema.keys({
+  type: Joi.string().valid('auction.bid.settled').required(),
+  data: Joi.object({
+    auctionId: Joi.string().required(),
+    bidId: Joi.string().required(),
+    orderId: Joi.string().required(),
+    creditId: Joi.string().required(),
+    quantity: Joi.number().integer().positive().required(),
+    bidPrice: Joi.number().min(0).required(),
+  }).required(),
+});
+
+export const auctionSettledSchema = baseEventSchema.keys({
+  type: Joi.string().valid('auction.settled').required(),
+  data: Joi.object({
+    auctionId: Joi.string().required(),
+    creditId: Joi.string().required(),
+    clearingPrice: Joi.number().min(0).allow(null).required(),
+    totalSold: Joi.number().integer().min(0).required(),
+    bidCount: Joi.number().integer().min(0).required(),
+  }).required(),
+});
+
+// ============================================================================
 // Event Schema Registry
 // ============================================================================
 
@@ -464,6 +491,10 @@ export const EventSchemaRegistry: Record<string, Joi.ObjectSchema> = {
   // Blockchain events
   'blockchain.transaction.initiated': blockchainTransactionInitiatedSchema,
   'blockchain.transaction.confirmed': blockchainTransactionConfirmedSchema,
+
+  // Auction events
+  'auction.bid.settled': auctionBidSettledSchema,
+  'auction.settled': auctionSettledSchema,
 
   // Notification events
   'notification.sent': notificationSentSchema,
