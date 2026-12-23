@@ -4,7 +4,7 @@ import * as request from 'supertest';
 import { JwtAuthGuard } from '../src/auth/guards/jwt-auth.guard';
 import { StellarController } from '../src/stellar/stellar.controller';
 import { TransferService } from '../src/stellar/transfer.service';
-import { MAX_BATCH_TRANSFERS } from '../src/stellar/dto/transfer.dto';
+import { MAX_BATCH_TRANSFER_SIZE as MAX_BATCH_TRANSFERS } from '../src/stellar/dto/transfer.dto';
 import { SorobanService } from '../src/stellar/soroban/soroban.service';
 import { CarbonAssetService } from '../src/stellar/soroban/contracts/carbon-asset.service';
 import { RetirementTrackerService } from '../src/stellar/soroban/contracts/retirement-tracker.service';
