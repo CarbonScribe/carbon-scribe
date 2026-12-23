@@ -197,7 +197,7 @@ JWT_EXPIRY=15m
 
 ## Development Seed Login
 
-For open-source contribution flow, the backend now auto-seeds a default development account on startup (non-production only).
+For local development, the backend can optionally seed a default development account.
 
 Default seeded credentials:
 
@@ -206,9 +206,10 @@ Default seeded credentials:
 
 Behavior:
 
-- Runs automatically when `NODE_ENV != production` and `DEV_SEED_ENABLED=true`
+- Runs only when `DEV_SEED_ENABLED=true` and `NODE_ENV` is `development` or `test`
 - Creates or updates the default company and user idempotently
-- Resets the seeded password on each boot when `DEV_SEED_RESET_PASSWORD=true`
+- Does not reset an existing seeded password unless `DEV_SEED_RESET_PASSWORD=true`
+- Refuses non-local `DATABASE_URL` hosts unless `DEV_SEED_ALLOW_NON_LOCAL_DATABASE=true` is explicitly set
 
 Seed configuration variables (in `.env`):
 
@@ -221,8 +222,9 @@ Seed configuration variables (in `.env`):
 - `DEV_SEED_COMPANY_ID`
 - `DEV_SEED_COMPANY_NAME`
 - `DEV_SEED_RESET_PASSWORD`
+- `DEV_SEED_ALLOW_NON_LOCAL_DATABASE`
 
-This is intended for local development only.
+This is intended for local development only. Seeding must be explicitly enabled and is rejected outside `development`/`test`.
 
 ## Retirement Scheduling API
 

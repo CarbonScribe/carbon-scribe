@@ -4,6 +4,10 @@ export const configSchema = Joi.object({
   NODE_ENV: Joi.string()
     .valid('development', 'test', 'production')
     .default('development'),
+  DEV_SEED_ENABLED: Joi.boolean().default(false),
+  DEV_SEED_RESET_PASSWORD: Joi.boolean().default(false),
+  DEV_SEED_ALLOW_NON_LOCAL_DATABASE: Joi.boolean().default(false),
+  DEV_SEED_ALLOW_NON_LOCAL_DB: Joi.boolean().default(false),
   PORT: Joi.number().port().default(3000),
   API_PREFIX: Joi.string().default('api/v1'),
   SERVICE_NAME: Joi.string().default('corporate-platform-backend'),

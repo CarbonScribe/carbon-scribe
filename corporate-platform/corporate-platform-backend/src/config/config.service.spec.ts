@@ -85,4 +85,36 @@ describe('ConfigService', () => {
       'a-perfectly-fine-dev-time-secret-value',
     );
   });
+
+  it.each(['production', 'staging', 'other'])(
+    'fails startup when dev seeding is enabled in NODE_ENV=%s',
+    (nodeEnv) => {
+      process.env.NODE_ENV = nodeEnv;
+      process.env.DEV_SEED_ENABLED = 'true';
+      process.env.JWT_SECRET = 'a-perfectly-fine-dev-time-secret-value';
+
+      expect(() => new ConfigService()).toThrow();
+    },
+  );
+
+  it.each(['development', 'test'])(
+    'allows dev seeding configuration in NODE_ENV=%s',
+    (nodeEnv) => {
+      process.env.NODE_ENV = nodeEnv;
+      process.env.DEV_SEED_ENABLED = 'true';
+      process.env.JWT_SECRET = 'a-perfectly-fine-dev-time-secret-value';
+
+      expect(() => new ConfigService()).not.toThrow();
+    },
+  );
+
+  it('fails startup when dev seeding is enabled without NODE_ENV', () => {
+    delete process.env.NODE_ENV;
+    process.env.DEV_SEED_ENABLED = 'true';
+    process.env.JWT_SECRET = 'a-perfectly-fine-dev-time-secret-value';
+
+    expect(() => new ConfigService()).toThrow(
+      /DEV_SEED_ENABLED=true is only allowed/,
+    );
+  });
 });
