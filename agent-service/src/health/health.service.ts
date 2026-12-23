@@ -1,3 +1,4 @@
+import { env } from "../config/env.js";
 import { anthropic, DEFAULT_MODEL } from "../llm/client.js";
 import { corporatePlatformClient } from "../clients/corporate-platform.client.js";
 import { projectPortalClient } from "../clients/project-portal.client.js";
@@ -76,6 +77,9 @@ function checkAnthropic(): Promise<HealthCheckDetail> {
  * etc.) doesn't cascade into agent-service reporting itself unready over
  * something it doesn't actually depend on. */
 function checkCorporatePlatform(): Promise<HealthCheckDetail> {
+  if (env.mockUpstreams) {
+    return Promise.resolve({ status: "healthy", latencyMs: 0 });
+  }
   return runCheck(
     () => corporatePlatformClient.http.get("/health/liveness"),
     "corporate-platform reachability check timed out",
@@ -83,6 +87,9 @@ function checkCorporatePlatform(): Promise<HealthCheckDetail> {
 }
 
 function checkProjectPortal(): Promise<HealthCheckDetail> {
+  if (env.mockUpstreams) {
+    return Promise.resolve({ status: "healthy", latencyMs: 0 });
+  }
   return runCheck(
     () => projectPortalClient.http.get("/health"),
     "project-portal reachability check timed out",

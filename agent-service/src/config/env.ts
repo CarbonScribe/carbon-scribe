@@ -53,6 +53,7 @@ export const env = {
   agentModel: process.env.AGENT_MODEL ?? "claude-opus-5",
 
   agentServiceJwtSecret: process.env.AGENT_SERVICE_JWT_SECRET ?? "",
+  mockUpstreams: boolean("AGENT_SERVICE_MOCK_UPSTREAMS"),
 
   serviceTokenSecrets,
   approvalReviewerServices: (process.env.APPROVAL_REVIEWER_SERVICES ?? "")
@@ -87,6 +88,7 @@ export const env = {
     "http://localhost:8080",
   ),
   mockProjectPortal:
+    boolean("AGENT_SERVICE_MOCK_UPSTREAMS") ||
     boolean("AGENT_SERVICE_MOCK_PROJECT_PORTAL") ||
     boolean("MOCK_PROJECT_PORTAL"),
 

@@ -1,0 +1,90 @@
+services:
+  agent-audit-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: agent_service
+    ports:
+      - "5433:5432"
+    volumes:
+      - agent-audit-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d agent_service"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  agent-service:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    env_file:
+      - .env
+    environment:
+      PORT: 4500
+      NODE_ENV: development
+      AGENT_AUDIT_DATABASE_URL: postgres://postgres:postgres@agent-audit-db:5432/agent_service
+      CORPORATE_PLATFORM_BASE_URL: http://corporate-platform-backend:3000
+      PROJECT_PORTAL_BASE_URL: http://project-portal-backend:8080
+      AGENT_SERVICE_MOCK_UPSTREAMS: ${AGENT_SERVICE_MOCK_UPSTREAMS:-true}
+    ports:
+      - "4500:4500"
+    depends_on:
+      agent-audit-db:
+        condition: service_healthy
+
+  upstream-db:
+    image: timescale/timescaledb-ha:pg16
+    profiles: ["full-stack"]
+    environment:
+      POSTGRES_USER: user
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: carbonscribe
+    volumes:
+      - upstream-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U user -d carbonscribe"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  corporate-platform-backend:
+    build:
+      context: ../corporate-platform/corporate-platform-backend
+      dockerfile: Dockerfile
+    profiles: ["full-stack"]
+    environment:
+      NODE_ENV: development
+      PORT: 3000
+      DATABASE_URL: postgresql://user:password@upstream-db:5432/carbonscribe
+      JWT_SECRET: ${CORPORATE_PLATFORM_JWT_SECRET}
+      AGENT_SERVICE_JWT_SECRET: ${AGENT_SERVICE_JWT_SECRET}
+    ports:
+      - "3000:3000"
+    depends_on:
+      upstream-db:
+        condition: service_healthy
+
+  project-portal-backend:
+    build:
+      context: ../project-portal/project-portal-backend
+      dockerfile: Dockerfile
+    profiles: ["full-stack"]
+    environment:
+      SERVER_HOST: 0.0.0.0
+      PORT: 8080
+      SERVER_MODE: development
+      DEBUG: "true"
+      DATABASE_URL: postgres://user:password@upstream-db:5432/carbonscribe?sslmode=disable
+      JWT_SECRET: ${PROJECT_PORTAL_JWT_SECRET}
+      AGENT_SERVICE_JWT_SECRET: ${AGENT_SERVICE_JWT_SECRET}
+    ports:
+      - "8080:8080"
+    depends_on:
+      upstream-db:
+        condition: service_healthy
+
+volumes:
+  agent-audit-data:
+  upstream-data:

@@ -139,6 +139,7 @@ npx openapi-typescript ../../agent-service/openapi.yaml -o src/agents/agent-serv
 | `AGENT_SERVICE_JWT_SECRET` | Secret used to sign outbound service tokens | - |
 | `CORPORATE_PLATFORM_JWT_SECRET` | Inbound JWT secret for corporate-platform calls | - |
 | `PROJECT_PORTAL_JWT_SECRET` | Inbound JWT secret for project-portal calls | - |
+| `AGENT_SERVICE_MOCK_UPSTREAMS` | Use fixture data for both upstream clients and skip their readiness probes | `false` |
 | `APPROVAL_REVIEWER_SERVICES` | Comma-separated list of services permitted to review approvals | `""` |
 | `APPROVAL_OUTBOX_POLL_INTERVAL_MS` | Outbox polling interval in milliseconds | `3000` |
 | `APPROVAL_OUTBOX_BATCH_SIZE` | Outbox batch processing size | `20` |
@@ -154,6 +155,37 @@ npx openapi-typescript ../../agent-service/openapi.yaml -o src/agents/agent-serv
 ---
 
 ## 🛠️ Development & Testing
+
+### Docker Compose
+
+From `agent-service/`, copy `.env.example` to `.env`, set `ANTHROPIC_API_KEY`
+if you want readiness and live agent runs to use Anthropic, then start the
+agent and its audit database:
+
+```bash
+cp .env.example .env
+docker compose up --build
+```
+
+The default configuration enables `AGENT_SERVICE_MOCK_UPSTREAMS`, so the
+corporate-platform and project-portal clients use their checked-in fixtures
+and their readiness checks do not require either backend. The audit database
+is started first and must pass its Postgres health check before agent-service
+starts. The service is available at `http://localhost:4500`.
+
+To start both backend applications and their shared PostGIS database, set
+`AGENT_SERVICE_MOCK_UPSTREAMS=false` in `.env`, then run:
+
+```bash
+docker compose --profile full-stack up --build
+```
+
+This profile builds `corporate-platform-backend` and `project-portal-backend`
+from their backend directories, and connects both to the same development
+database. The agent uses their compose-network URLs and the `AGENT_SERVICE_JWT_SECRET`
+value is passed to the agent and both backends so outbound service tokens use
+the same signing key. Keep all `.env` secrets local and do not use these
+development credentials outside local development.
 
 ### Setup & Run
 

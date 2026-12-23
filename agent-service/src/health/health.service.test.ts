@@ -23,6 +23,7 @@ vi.mock("../clients/project-portal.client.js", () => ({
 }));
 
 const { getReadiness } = await import("./health.service.js");
+const { env } = await import("../config/env.js");
 
 describe("getReadiness", () => {
   beforeEach(() => {
@@ -48,6 +49,29 @@ describe("getReadiness", () => {
     expect(result.checks.corporatePlatform.status).toBe("healthy");
     expect(result.checks.projectPortal.status).toBe("healthy");
     expect(typeof result.uptimeSeconds).toBe("number");
+  });
+
+  it("skips upstream readiness probes in fixture mode", async () => {
+    env.mockUpstreams = true;
+    modelsRetrieveMock.mockResolvedValue({ id: "claude-opus-5" });
+
+    try {
+      const result = await getReadiness();
+
+      expect(result.status).toBe("healthy");
+      expect(result.checks.corporatePlatform).toEqual({
+        status: "healthy",
+        latencyMs: 0,
+      });
+      expect(result.checks.projectPortal).toEqual({
+        status: "healthy",
+        latencyMs: 0,
+      });
+      expect(corporatePlatformGetMock).not.toHaveBeenCalled();
+      expect(projectPortalGetMock).not.toHaveBeenCalled();
+    } finally {
+      env.mockUpstreams = false;
+    }
   });
 
   it("returns unhealthy with per-dependency detail when the Anthropic API is down", async () => {
