@@ -1,6 +1,11 @@
 import axios from "axios";
+import {
+  getRequestContext,
+  getRequestId,
+} from "../shared/context/request-context.js";
 import { z } from "zod";
 import { env } from "../config/env.js";
+import { signServiceToken } from "../shared/auth/service-token.js";
 import type { ErrorCategory } from "../llm/errors.js";
 import {
   type ClientCallOptions,
@@ -11,6 +16,7 @@ import {
 import {
   mockConfirmAlertResponse,
   mockMethodologies,
+  mockProject,
 } from "./project-portal.client.fixtures.js";
 
 // Thin HTTP client for project-portal-backend (Go). Agent tools call
@@ -18,19 +24,115 @@ import {
 // logic lives in one place.
 //
 // TODO: add the remaining endpoints agent tools need, e.g.:
-//   - getProject(projectId)
 //   - getMonitoringAlerts(projectId, since)
 //   - getSatelliteTimeseries(projectId, metric: "ndvi" | "biomass")
-// Outbound auth (agent-service authenticating itself to
-// project-portal-backend) is a separate, not-yet-specified concern — out
-// of scope for issue #579, which replaced the shared-secret check on
-// agent-service's own inbound routes (see
-// shared/middleware/auth.middleware.ts). project-portal-backend has no
-// service-to-service auth guard today regardless of what header this
-// client sends, so there is nothing to authenticate against yet.
+// Outbound requests use a short-lived HS256 service token with issuer
+// "agent-service". project-portal-backend must register the matching
+// PROJECT_PORTAL_OUTBOUND_JWT_SECRET and enforce it with a service-token
+// guard on its internal and protected read routes.
 const http = axios.create({
   baseURL: env.projectPortalBaseUrl,
+  timeout: env.upstreamHttpTimeoutMs,
 });
+
+http.interceptors.request.use((config) => {
+  if (env.mockProjectPortal) {
+    return config;
+  }
+  if (!env.projectPortalOutboundJwtSecret) {
+    throw new Error(
+      "Missing required env var: PROJECT_PORTAL_OUTBOUND_JWT_SECRET",
+    );
+  }
+
+  const requestId = getRequestId();
+  config.signal ??= getRequestContext()?.abortController.signal;
+  if (requestId) config.headers["x-request-id"] = requestId;
+  config.headers.Authorization = `Bearer ${signServiceToken(
+    "agent-service",
+    env.projectPortalOutboundJwtSecret,
+  )}`;
+  return config;
+});
+
+const ProjectSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  type: z.string(),
+  location: z.string(),
+  area: z.number(),
+  start_date: z.coerce.date(),
+  farmers: z.number().int(),
+  carbon_credits: z.number().int(),
+  progress: z.number().int(),
+  icon: z.string(),
+  methodology_token_id: z.number().int(),
+  methodology_contract_id: z.string(),
+  status: z.string(),
+  stellar_wallet_address: z.string().optional(),
+  created_at: z.coerce.date(),
+  updated_at: z.coerce.date(),
+});
+
+export type Project = z.infer<typeof ProjectSchema>;
+
+export class ProjectNotFoundError extends Error {
+  constructor(public readonly projectId: string) {
+    super(`Project not found: ${projectId}`);
+    this.name = "ProjectNotFoundError";
+  }
+}
+
+// ---------------------------------------------------------------------------
+// getProject
+// ---------------------------------------------------------------------------
+
+/**
+ * Fetch a project by ID from project-portal-backend.
+ *
+ * Request: `GET /api/v1/projects/:id`.
+ * Response body: the project object returned by the backend.
+ *
+ * @throws {ProjectNotFoundError} when project-portal returns 404.
+ * @throws {z.ZodError} when the response body doesn't match the project shape.
+ */
+async function getProject(
+  projectId: string,
+  options: ClientCallOptions = {},
+): Promise<Project> {
+  if (env.mockProjectPortal) {
+    return mockProject;
+  }
+  const context: CallContext = {
+    clientName: "project-portal",
+    operation: "getProject",
+    method: "GET",
+    path: `/api/v1/projects/${encodeURIComponent(projectId)}`,
+    requestId: options.requestId,
+  };
+
+  let response;
+  try {
+    response = await requestWithLogging(context, () => http.get(context.path));
+  } catch (err) {
+    if (axios.isAxiosError(err) && err.response?.status === 404) {
+      throw new ProjectNotFoundError(projectId);
+    }
+    throw err;
+  }
+
+  const result = ProjectSchema.safeParse(response.data);
+  if (!result.success) {
+    logSchemaValidationError(
+      context,
+      response.status,
+      response.data,
+      result.error,
+    );
+    throw result.error;
+  }
+  return result.data;
+}
 
 // ---------------------------------------------------------------------------
 // getMethodologies
@@ -289,6 +391,7 @@ export function classifyConfirmAlertError(err: unknown): {
 
 export const projectPortalClient = {
   http,
+  getProject,
   getMethodologies,
   confirmAlert,
 };

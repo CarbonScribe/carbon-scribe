@@ -3,7 +3,8 @@ import type { StoreState } from "../store";
 import type { RegisterPayload, AuthSlice, WalletState } from "./auth.types";
 import { getProfileApi, loginApi, logoutApi, refreshApi, registerApi, normalizeUser, walletChallengeApi, walletLoginApi } from "@/lib/api/auth.api";
 import { setAuthToken, setOnUnauthorized } from "@/lib/api/axios";
-import { connectWallet as connectWalletHelper, isValidStellarAddress } from "@/lib/stellar/wallet";
+import { connectWallet as connectWalletHelper } from "@/lib/stellar/wallet";
+import { isValidStellarAddress } from "@/lib/stellar/address";
 
 const INITIAL_AUTH_STATE = {
   token: null,
@@ -259,7 +260,7 @@ export const createAuthSlice: StateCreator<StoreState, [], [], AuthSlice> = (set
 
         set((s) => ({
           token: refreshed.access_token,
-          refreshToken: refreshed.refresh_token ?? s.refreshToken,
+          refreshToken: refreshed.refresh_token,
           expiresIn: refreshed.expires_in,
           tokenType: refreshed.token_type ?? s.tokenType,
           isAuthenticated: true,

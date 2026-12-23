@@ -1,14 +1,18 @@
 'use client';
 
-import { useState } from 'react';
-import { X, Loader2, Plus } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { X, Loader2, Plus, Pencil } from 'lucide-react';
 import { useStore } from '@/lib/store/store';
 import { showToast } from '@/components/ui/Toast';
-import type { ProjectCreateRequest } from '@/lib/store/projects/projects.types';
+import type { Project, ProjectCreateRequest } from '@/lib/store/projects/projects.types';
 
 interface CreateProjectModalProps {
   isOpen: boolean;
   onClose: () => void;
+  /** When provided, the modal edits this project instead of creating a new one. */
+  project?: Project;
+  /** Called after a successful edit, so the caller can refresh its own view of the project. */
+  onSaved?: () => void;
 }
 
 const PROJECT_TYPES = [
@@ -22,26 +26,54 @@ const PROJECT_TYPES = [
 
 const PROJECT_ICONS = ['🌳', '🌾', '🌊', '🪴', '🏔️', '🎋', '🌿', '🌱'];
 
-const CreateProjectModal = ({ isOpen, onClose }: CreateProjectModalProps) => {
-  const createProject = useStore((state) => state.createProject);
-  const isCreating = useStore((state) => state.loading.isCreating);
+const emptyFormData = (): ProjectCreateRequest => ({
+  name: '',
+  type: PROJECT_TYPES[0],
+  location: '',
+  area: 0,
+  start_date: '',
+  farmers: 0,
+  carbon_credits: 0,
+  progress: 0,
+  icon: '🌳',
+  status: 'pending',
+});
 
-  const [formData, setFormData] = useState<ProjectCreateRequest>({
-    name: '',
-    type: PROJECT_TYPES[0],
-    location: '',
-    area: 0,
-    start_date: '',
-    farmers: 0,
-    carbon_credits: 0,
-    progress: 0,
-    icon: '🌳',
-    status: 'pending',
-  });
+const formDataFromProject = (project: Project): ProjectCreateRequest => ({
+  name: project.name,
+  type: project.type,
+  location: project.location,
+  area: project.area,
+  start_date: project.start_date ? project.start_date.slice(0, 10) : '',
+  farmers: project.farmers,
+  carbon_credits: project.carbon_credits,
+  progress: project.progress,
+  icon: project.icon,
+  status: project.status,
+});
+
+const CreateProjectModal = ({ isOpen, onClose, project, onSaved }: CreateProjectModalProps) => {
+  const isEditMode = Boolean(project);
+  const createProject = useStore((state) => state.createProject);
+  const updateProject = useStore((state) => state.updateProject);
+  const isCreating = useStore((state) => state.loading.isCreating);
+  const isUpdating = useStore((state) => state.loading.isUpdating);
+  const isSaving = isEditMode ? isUpdating : isCreating;
+
+  const [formData, setFormData] = useState<ProjectCreateRequest>(() =>
+    project ? formDataFromProject(project) : emptyFormData()
+  );
 
   const [validationErrors, setValidationErrors] = useState<
     Record<string, string>
   >({});
+
+  useEffect(() => {
+    if (isOpen) {
+      setFormData(project ? formDataFromProject(project) : emptyFormData());
+      setValidationErrors({});
+    }
+  }, [isOpen, project]);
 
   if (!isOpen) return null;
 
@@ -67,23 +99,21 @@ const CreateProjectModal = ({ isOpen, onClose }: CreateProjectModalProps) => {
 
     if (!validate()) return;
 
+    if (isEditMode && project) {
+      // updateProject already shows its own success/error toast.
+      const result = await updateProject(project.id, formData);
+      if (result) {
+        onSaved?.();
+        onClose();
+      }
+      return;
+    }
+
     const result = await createProject(formData);
 
     if (result) {
       showToast('success', `Project "${result.name}" created successfully!`);
-      // Reset form
-      setFormData({
-        name: '',
-        type: PROJECT_TYPES[0],
-        location: '',
-        area: 0,
-        start_date: '',
-        farmers: 0,
-        carbon_credits: 0,
-        progress: 0,
-        icon: '🌳',
-        status: 'pending',
-      });
+      setFormData(emptyFormData());
       setValidationErrors({});
       onClose();
     } else {
@@ -124,10 +154,14 @@ const CreateProjectModal = ({ isOpen, onClose }: CreateProjectModalProps) => {
         <div className="sticky top-0 bg-white rounded-t-2xl px-6 py-4 border-b border-gray-200 flex items-center justify-between z-10">
           <div className="flex items-center gap-3">
             <div className="p-2 rounded-xl bg-emerald-100" aria-hidden="true">
-              <Plus className="w-5 h-5 text-emerald-600" />
+              {isEditMode ? (
+                <Pencil className="w-5 h-5 text-emerald-600" />
+              ) : (
+                <Plus className="w-5 h-5 text-emerald-600" />
+              )}
             </div>
             <h2 id="modal-title" className="text-xl font-bold text-gray-900">
-              Create New Project
+              {isEditMode ? 'Edit Project' : 'Create New Project'}
             </h2>
           </div>
           <button
@@ -140,7 +174,7 @@ const CreateProjectModal = ({ isOpen, onClose }: CreateProjectModalProps) => {
         </div>
 
         {/* Form */}
-        <form onSubmit={handleSubmit} className="p-6 space-y-5" aria-label="Create new project form">
+        <form onSubmit={handleSubmit} className="p-6 space-y-5" aria-label={isEditMode ? 'Edit project form' : 'Create new project form'}>
           {/* Project Name */}
           <div>
             <label htmlFor="project-name" className="block text-sm font-medium text-gray-700 mb-1">
@@ -323,21 +357,26 @@ const CreateProjectModal = ({ isOpen, onClose }: CreateProjectModalProps) => {
             <button
               type="button"
               onClick={onClose}
-              disabled={isCreating}
+              disabled={isSaving}
               className="flex-1 py-2.5 px-4 border border-gray-300 text-gray-700 rounded-xl font-medium hover:bg-gray-50 transition-colors disabled:opacity-50"
             >
               Cancel
             </button>
             <button
               type="submit"
-              disabled={isCreating}
+              disabled={isSaving}
               className="flex-1 py-2.5 px-4 bg-linear-to-r from-emerald-500 to-teal-600 text-white rounded-xl font-medium hover:opacity-90 transition-opacity flex items-center justify-center gap-2 disabled:opacity-50"
-              aria-busy={isCreating}
+              aria-busy={isSaving}
             >
-              {isCreating ? (
+              {isSaving ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-                  <span>Creating...</span>
+                  <span>{isEditMode ? 'Saving...' : 'Creating...'}</span>
+                </>
+              ) : isEditMode ? (
+                <>
+                  <Pencil className="w-4 h-4" aria-hidden="true" />
+                  <span>Save Changes</span>
                 </>
               ) : (
                 <>

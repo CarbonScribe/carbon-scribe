@@ -21,7 +21,6 @@ import (
 	"carbon-scribe/project-portal/project-portal-backend/internal/geospatial"
 	"carbon-scribe/project-portal/project-portal-backend/internal/health"
 	"carbon-scribe/project-portal/project-portal-backend/internal/integration"
-	integrationstellar "carbon-scribe/project-portal/project-portal-backend/internal/integration/stellar"
 	"carbon-scribe/project-portal/project-portal-backend/internal/middleware"
 	"carbon-scribe/project-portal/project-portal-backend/internal/monitoring"
 	"carbon-scribe/project-portal/project-portal-backend/internal/monitoring/analytics"
@@ -72,6 +71,7 @@ func main() {
 	if err := cfg.Validate(); err != nil {
 		log.Fatalf("❌ Invalid configuration: %v", err)
 	}
+	isProduction := !cfg.Debug
 
 	// ============================================================================
 	// Initialize OpenTelemetry Tracing (issue #695)
@@ -102,7 +102,8 @@ func main() {
 
 	// --- Quality Scoring ---
 	qualityRepo := quality.NewRepository(db)
-	qualityService := quality.NewService(qualityRepo)
+	qualityMethodologyRepo := methodology.NewRepository(db)
+	qualityService := quality.NewService(qualityRepo, qualityMethodologyRepo)
 	qualityHandler := quality.NewHandler(qualityService)
 
 	// Run all migrations
@@ -202,8 +203,12 @@ func main() {
 	projectRepo := project.NewRepository(db)
 	methodologyRepo := methodology.NewRepository(db)
 	methodologyCapRepo := methodology.NewCapRepository(db)
-	methodologyService := methodology.NewService(methodologyRepo, methodology.NewContractClientFromEnv())
-	methodologyCapClient := integrationstellar.NewMethodologyClientFromEnv()
+	methodologyContractClient, err := methodology.NewContractClientFromEnv(cfg.Soroban.RPCURL, cfg.Soroban.NetworkPassphrase)
+	if err != nil {
+		log.Fatalf("❌ Failed to configure methodology contract client: %v", err)
+	}
+	methodologyService := methodology.NewService(methodologyRepo, methodologyContractClient)
+	methodologyCapClient := methodologyContractClient
 	methodologyCapService := methodology.NewCapEnforcementService(methodologyCapRepo, methodologyRepo, methodologyCapClient)
 
 	// --- Methodology Compliance Validator ---
@@ -212,7 +217,6 @@ func main() {
 	// isProduction mirrors the release-mode signal used for gin.SetMode below:
 	// Debug is only true when explicitly enabled, so an unconfigured
 	// environment fails closed to the stricter production checks.
-	isProduction := !cfg.Debug
 	mintingContractClient, err := minting.NewContractClientFromEnv(isProduction, cfg.Soroban.RPCURL, cfg.Soroban.NetworkPassphrase)
 	if err != nil {
 		log.Fatalf("❌ Failed to configure carbon asset minting contract client: %v", err)
@@ -233,7 +237,8 @@ func main() {
 	}
 
 	mintingCapValidator := minting.NewCapValidator(methodologyCapService)
-	mintingService := minting.NewService(db, mintingContractClient, mintingCapValidator, cfg.Soroban.NetworkPassphrase)
+	geospatialRepo := geospatial.NewRepository(db)
+	mintingService := minting.NewService(db, mintingContractClient, mintingCapValidator, cfg.Soroban.NetworkPassphrase, geospatialRepo)
 
 	// Apply the configured minting retry policy (exponential backoff with
 	// jitter). NewService already resolves this from the environment; this
@@ -292,11 +297,13 @@ func main() {
 	collaborationService := collaboration.NewService(collaborationRepo)
 	collaborationHandler := collaboration.NewHandler(collaborationService)
 
-	geospatialRepo := geospatial.NewRepository(db)
 	geospatialService := geospatial.NewService(geospatialRepo, db)
 	geospatialHandler := geospatial.NewHandler(geospatialService)
 	financingRepo := financing.NewRepository(db)
-	financingService := financing.NewService(financingRepo, methodologyService, methodologyCapService, authRepo, cfg.Soroban.RPCURL, cfg.Soroban.NetworkPassphrase)
+	financingService, err := financing.NewService(financingRepo, methodologyService, methodologyCapService, authRepo, cfg.Soroban.RPCURL, cfg.Soroban.NetworkPassphrase, cfg.Soroban.HorizonURL, collaborationSellerAuthorizer{repo: collaborationRepo})
+	if err != nil {
+		log.Fatalf("❌ Failed to configure financing Stellar clients: %v", err)
+	}
 	financingHandler := financing.NewHandler(financingService).WithRateLimiter(rateLimiter).WithRateLimiter(rateLimiter)
 	settingsRepo := settings.NewRepository(db)
 	settingsService, err := settings.NewService(settingsRepo, settings.Config{
@@ -391,7 +398,15 @@ func main() {
 	// Initialize inventory service for on-chain credit querying
 	inventoryCacheTTL := parseDuration(cfg.Soroban.InventoryCacheTTL, 5*time.Minute)
 	inventoryRepo := inventory.NewRepository(db)
-	sorobanClient := inventory.NewMockSorobanClient()
+	sorobanClient, err := inventory.NewSorobanClientFromConfig(isProduction, inventory.SorobanConfig{
+		RPCURL:            cfg.Soroban.RPCURL,
+		NetworkPassphrase: cfg.Soroban.NetworkPassphrase,
+		ContractID:        cfg.Soroban.CarbonAssetContract,
+		UseMock:           cfg.Soroban.InventoryUseMock,
+	})
+	if err != nil {
+		log.Fatalf("❌ Failed to configure inventory Soroban client: %v", err)
+	}
 	inventoryService := inventory.NewService(inventoryRepo, sorobanClient, inventoryCacheTTL)
 	inventoryHandler := inventory.NewHandler(inventoryService)
 	log.Println("✅ Credit inventory service initialized")
@@ -521,6 +536,14 @@ func main() {
 	}
 
 	router := gin.Default()
+
+	// Set defensive HTTP security response headers on every route (#896),
+	// registered immediately after the router is created so early middleware
+	// rejections (413, 403 CORS) and health checks carry them too.
+	router.Use(security.SecurityHeaders(security.SecurityHeadersConfig{
+		IsProduction: isProduction,
+		HSTSOnHTTPS:  cfg.Security.HSTSOnHTTPS,
+	}))
 
 	// Enforce a maximum request body size on every route (#797), registered
 	// right after the router is created so no other middleware ever gets a
@@ -755,6 +778,7 @@ func runAllMigrations(db *gorm.DB) error {
 		// Auth models
 		&auth.User{},
 		&auth.UserSession{},
+		&auth.UsedRefreshToken{},
 		&auth.UserWallet{},
 		&auth.AuthToken{},
 		&auth.RolePermission{},

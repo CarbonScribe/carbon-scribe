@@ -52,7 +52,10 @@ describe("getReadiness", () => {
   });
 
   it("skips upstream readiness probes in fixture mode", async () => {
-    env.mockUpstreams = true;
+    const previousCorporatePlatformMock = env.mockCorporatePlatform;
+    const previousProjectPortalMock = env.mockProjectPortal;
+    env.mockCorporatePlatform = true;
+    env.mockProjectPortal = true;
     modelsRetrieveMock.mockResolvedValue({ id: "claude-opus-5" });
 
     try {
@@ -70,7 +73,8 @@ describe("getReadiness", () => {
       expect(corporatePlatformGetMock).not.toHaveBeenCalled();
       expect(projectPortalGetMock).not.toHaveBeenCalled();
     } finally {
-      env.mockUpstreams = false;
+      env.mockCorporatePlatform = previousCorporatePlatformMock;
+      env.mockProjectPortal = previousProjectPortalMock;
     }
   });
 

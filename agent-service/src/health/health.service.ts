@@ -77,7 +77,7 @@ function checkAnthropic(): Promise<HealthCheckDetail> {
  * etc.) doesn't cascade into agent-service reporting itself unready over
  * something it doesn't actually depend on. */
 function checkCorporatePlatform(): Promise<HealthCheckDetail> {
-  if (env.mockUpstreams) {
+  if (env.mockCorporatePlatform) {
     return Promise.resolve({ status: "healthy", latencyMs: 0 });
   }
   return runCheck(
@@ -87,7 +87,7 @@ function checkCorporatePlatform(): Promise<HealthCheckDetail> {
 }
 
 function checkProjectPortal(): Promise<HealthCheckDetail> {
-  if (env.mockUpstreams) {
+  if (env.mockProjectPortal) {
     return Promise.resolve({ status: "healthy", latencyMs: 0 });
   }
   return runCheck(

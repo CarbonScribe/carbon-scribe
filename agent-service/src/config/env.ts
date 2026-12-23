@@ -51,9 +51,12 @@ export const env = {
 
   anthropicApiKey: process.env.ANTHROPIC_API_KEY ?? "",
   agentModel: process.env.AGENT_MODEL ?? "claude-opus-5",
+  anthropicMaxRetries: positiveInteger("ANTHROPIC_MAX_RETRIES", 2),
+  anthropicTimeoutMs: positiveInteger("ANTHROPIC_TIMEOUT_MS", 60000),
 
   agentServiceJwtSecret: process.env.AGENT_SERVICE_JWT_SECRET ?? "",
-  mockUpstreams: boolean("AGENT_SERVICE_MOCK_UPSTREAMS"),
+  projectPortalOutboundJwtSecret:
+    process.env.PROJECT_PORTAL_OUTBOUND_JWT_SECRET ?? "",
 
   serviceTokenSecrets,
   approvalReviewerServices: (process.env.APPROVAL_REVIEWER_SERVICES ?? "")
@@ -91,6 +94,10 @@ export const env = {
     boolean("AGENT_SERVICE_MOCK_UPSTREAMS") ||
     boolean("AGENT_SERVICE_MOCK_PROJECT_PORTAL") ||
     boolean("MOCK_PROJECT_PORTAL"),
+  mockCorporatePlatform:
+    boolean("AGENT_SERVICE_MOCK_UPSTREAMS") ||
+    boolean("AGENT_SERVICE_MOCK_CORPORATE_PLATFORM") ||
+    boolean("MOCK_CORPORATE_PLATFORM"),
 
   agentAuditDatabaseUrl: required(
     "AGENT_AUDIT_DATABASE_URL",
@@ -108,11 +115,32 @@ export const env = {
     "AGENT_MAX_TOKENS_PER_RUN",
     DEFAULT_MAX_TOKENS_PER_RUN,
   ),
+  agentRateLimitPerMinute: positiveInteger("AGENT_RATE_LIMIT_PER_MINUTE", 60),
+  agentRateLimits: {
+    discovery: positiveInteger(
+      "AGENT_RATE_LIMIT_DISCOVERY_PER_MINUTE",
+      Number(process.env.AGENT_RATE_LIMIT_PER_MINUTE ?? 60),
+    ),
+    "pdd-draft": positiveInteger(
+      "AGENT_RATE_LIMIT_PDD_DRAFT_PER_MINUTE",
+      Number(process.env.AGENT_RATE_LIMIT_PER_MINUTE ?? 60),
+    ),
+    "compliance-report": positiveInteger(
+      "AGENT_RATE_LIMIT_COMPLIANCE_REPORT_PER_MINUTE",
+      Number(process.env.AGENT_RATE_LIMIT_PER_MINUTE ?? 60),
+    ),
+    "alert-triage": positiveInteger(
+      "AGENT_RATE_LIMIT_ALERT_TRIAGE_PER_MINUTE",
+      Number(process.env.AGENT_RATE_LIMIT_PER_MINUTE ?? 60),
+    ),
+  } as Record<string, number>,
 
   // Bound on graceful shutdown (#700): if in-flight requests haven't
   // drained within this window after SIGTERM/SIGINT, the process
   // force-exits rather than hanging a deploy indefinitely.
   shutdownTimeoutMs: positiveInteger("SHUTDOWN_TIMEOUT_MS", 15000),
+  agentRequestTimeoutMs: positiveInteger("AGENT_REQUEST_TIMEOUT_MS", 120000),
+  upstreamHttpTimeoutMs: positiveInteger("UPSTREAM_HTTP_TIMEOUT_MS", 10000),
 
   // Explicit express.json() body size cap, shared by every agent route
   // (#704) — see shared/middleware/body-limit.ts for why 1 MiB and why one

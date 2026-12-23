@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -409,8 +410,19 @@ func (s *Service) RefreshToken(refreshToken string) (*TokenResponse, error) {
 
 	// Extract user ID from claims
 	userID, ok := claims["user_id"].(string)
-	if !ok {
+	jti, hasJTI := claims["jti"].(string)
+	sessionID, hasSessionID := claims["session_id"].(string)
+	if !ok || !hasJTI || jti == "" || !hasSessionID || sessionID == "" {
 		return nil, errors.New("invalid token claims")
+	}
+	jtiHash := hashRefreshJTI(jti)
+	reused, err := s.repository.RevokeSessionOnRefreshTokenReuse(sessionID, jtiHash)
+	if err != nil {
+		return nil, fmt.Errorf("failed to check refresh token reuse: %w", err)
+	}
+	if reused {
+		log.Printf("[SECURITY] refresh token reuse detected user_id=%s session_id=%s", userID, sessionID)
+		return nil, errors.New("invalid refresh token")
 	}
 
 	// Get user
@@ -435,17 +447,31 @@ func (s *Service) RefreshToken(refreshToken string) (*TokenResponse, error) {
 		return nil, fmt.Errorf("failed to retrieve permissions: %w", err)
 	}
 
-	// Generate new access token
-	accessToken, err := s.tokenManager.GenerateAccessToken(user, permissions)
+	// Generate a replacement pair bound to the existing session.
+	tokenResp, _, newJTI, err := s.tokenManager.GenerateTokenPairForSession(user, permissions, sessionID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to generate access token: %w", err)
+		return nil, fmt.Errorf("failed to generate replacement tokens: %w", err)
 	}
 
-	return &TokenResponse{
-		AccessToken: accessToken,
-		ExpiresIn:   int64(s.tokenManager.AccessTokenExpiry.Seconds()),
-		TokenType:   "Bearer",
-	}, nil
+	var rotated bool
+	rotated, reused, err = s.repository.RotateRefreshToken(
+		sessionID,
+		jtiHash,
+		hashRefreshJTI(newJTI),
+		time.Now().Add(s.tokenManager.RefreshTokenExpiry),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to rotate refresh token: %w", err)
+	}
+	if reused {
+		log.Printf("[SECURITY] refresh token reuse detected user_id=%s session_id=%s", userID, sessionID)
+		return nil, errors.New("invalid refresh token")
+	}
+	if !rotated {
+		return nil, errors.New("invalid refresh token")
+	}
+
+	return tokenResp, nil
 }
 
 // ChangePassword changes a user's password
@@ -699,26 +725,21 @@ func (s *Service) createSessionAndTokens(user *User, ipAddress, userAgent string
 		return nil, fmt.Errorf("failed to retrieve permissions: %w", err)
 	}
 
-	// Generate token pair
-	tokenResp, err := s.tokenManager.GenerateTokenPair(user, permissions)
+	sessionID := uuid.New().String()
+	tokenResp, accessJTI, refreshJTI, err := s.tokenManager.GenerateTokenPairForSession(user, permissions, sessionID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate tokens: %w", err)
 	}
 
-	// Extract JTI from tokens to store in session
-	// In a real implementation, you would properly extract JTI from JWT tokens
-	accessJTI := uuid.New().String()
-	refreshJTI := uuid.New().String()
-
 	// Create session
 	session := &UserSession{
-		ID:             uuid.New().String(),
+		ID:             sessionID,
 		UserID:         user.ID,
 		AccessTokenID:  accessJTI,
-		RefreshTokenID: refreshJTI,
+		RefreshTokenID: hashRefreshJTI(refreshJTI),
 		IPAddress:      ipAddress,
 		UserAgent:      userAgent,
-		ExpiresAt:      time.Now().Add(s.tokenManager.AccessTokenExpiry),
+		ExpiresAt:      time.Now().Add(s.tokenManager.RefreshTokenExpiry),
 		IsRevoked:      false,
 		CreatedAt:      time.Now(),
 	}
@@ -747,6 +768,11 @@ func (s *Service) createSessionAndTokens(user *User, ipAddress, userAgent string
 		RefreshToken: tokenResp.RefreshToken,
 		ExpiresIn:    tokenResp.ExpiresIn,
 	}, nil
+}
+
+func hashRefreshJTI(jti string) string {
+	hash := sha256.Sum256([]byte(jti))
+	return hex.EncodeToString(hash[:])
 }
 
 // ClearLockout manually clears a user's account lockout state (e.g. by admin or support)

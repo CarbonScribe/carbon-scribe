@@ -1,8 +1,10 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -23,6 +25,7 @@ func newAuthTestService(t *testing.T, opts ...ServiceOption) (*Service, *Reposit
 	require.NoError(t, db.Exec("CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, password_hash TEXT, wallet_address TEXT, full_name TEXT, organization TEXT, role TEXT, email_verified BOOLEAN, is_active BOOLEAN, failed_login_attempts INT DEFAULT 0, locked_until DATETIME, last_login_at DATETIME, created_at DATETIME, updated_at DATETIME)").Error)
 	require.NoError(t, db.Exec("CREATE TABLE auth_tokens (id TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL, user_id TEXT NOT NULL, token_type TEXT NOT NULL, expires_at DATETIME NOT NULL, used BOOLEAN, used_at DATETIME, created_at DATETIME)").Error)
 	require.NoError(t, db.Exec("CREATE TABLE user_sessions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, access_token_id TEXT UNIQUE NOT NULL, refresh_token_id TEXT UNIQUE NOT NULL, ip_address TEXT, user_agent TEXT, expires_at DATETIME NOT NULL, is_revoked BOOLEAN DEFAULT FALSE, created_at DATETIME)").Error)
+	require.NoError(t, db.Exec("CREATE TABLE used_refresh_tokens (jti_hash TEXT PRIMARY KEY, session_id TEXT NOT NULL, used_at DATETIME NOT NULL)").Error)
 	require.NoError(t, db.Exec("CREATE TABLE role_permissions (role TEXT PRIMARY KEY, permissions TEXT, description TEXT, created_at DATETIME, updated_at DATETIME)").Error)
 	repo := NewRepository(db)
 	tm := NewTokenManager("test-secret", 15*time.Minute, 24*time.Hour)
@@ -59,6 +62,20 @@ func (f *fakeEmailer) emails() []sentEmail {
 	return out
 }
 
+func createVerifiedLogin(t *testing.T, svc *Service, repo *Repository, email, password string) *AuthResponse {
+	t.Helper()
+	_, verificationToken, err := svc.Register(email, password, "Test User", "Org")
+	require.NoError(t, err)
+	require.NoError(t, svc.VerifyEmail(verificationToken))
+
+	authResponse, err := svc.Login(email, password, "127.0.0.1", "test")
+	require.NoError(t, err)
+	user, err := repo.GetUserByEmail(email)
+	require.NoError(t, err)
+	require.NotNil(t, user)
+	return authResponse
+}
+
 func TestAuthConstants(t *testing.T) {
 	require.Equal(t, 12, DefaultPasswordHashCost)
 	require.Equal(t, 24*time.Hour, EmailVerificationTokenTTL)
@@ -68,6 +85,88 @@ func TestAuthConstants(t *testing.T) {
 func TestNewServiceDefaultPasswordHashCost(t *testing.T) {
 	svc := NewService(nil, nil, nil, 0)
 	require.Equal(t, DefaultPasswordHashCost, svc.passwordHashCost)
+}
+
+func TestRefreshTokenRotatesAndRejectsPreviousToken(t *testing.T) {
+	svc, repo, db := newAuthTestService(t)
+	login := createVerifiedLogin(t, svc, repo, "rotate@example.com", "password123")
+
+	refreshed, err := svc.RefreshToken(login.RefreshToken)
+	require.NoError(t, err)
+	require.NotEmpty(t, refreshed.RefreshToken)
+	require.NotEqual(t, login.RefreshToken, refreshed.RefreshToken)
+	require.NotEmpty(t, refreshed.AccessToken)
+
+	claims, err := svc.tokenManager.ValidateRefreshToken(refreshed.RefreshToken)
+	require.NoError(t, err)
+	require.Equal(t, "refresh", claims["token_type"])
+	require.NotEmpty(t, claims["jti"])
+	require.NotEmpty(t, claims["session_id"])
+
+	var session UserSession
+	require.NoError(t, db.First(&session, "id = ?", claims["session_id"]).Error)
+	require.Equal(t, hashRefreshJTI(claims["jti"].(string)), session.RefreshTokenID)
+	require.NotEqual(t, claims["jti"], session.RefreshTokenID)
+
+	_, err = svc.RefreshToken(login.RefreshToken)
+	require.Error(t, err, "the previous refresh token must no longer be accepted")
+}
+
+func TestRefreshTokenReuseRevokesSessionFamilyAndLogsSecurityEvent(t *testing.T) {
+	svc, repo, _ := newAuthTestService(t)
+	login := createVerifiedLogin(t, svc, repo, "reuse@example.com", "password123")
+	refreshed, err := svc.RefreshToken(login.RefreshToken)
+	require.NoError(t, err)
+
+	var output bytes.Buffer
+	originalOutput := log.Writer()
+	log.SetOutput(&output)
+	defer log.SetOutput(originalOutput)
+
+	_, err = svc.RefreshToken(login.RefreshToken)
+	require.Error(t, err)
+	require.Contains(t, output.String(), "refresh token reuse detected")
+
+	_, err = svc.RefreshToken(refreshed.RefreshToken)
+	require.Error(t, err, "replay must revoke the entire session family")
+}
+
+func TestLogoutInvalidatesRefreshToken(t *testing.T) {
+	svc, repo, _ := newAuthTestService(t)
+	login := createVerifiedLogin(t, svc, repo, "logout@example.com", "password123")
+
+	claims, err := svc.tokenManager.ValidateAccessToken(login.AccessToken)
+	require.NoError(t, err)
+	sessionID, ok := claims["session_id"].(string)
+	require.True(t, ok)
+	require.NoError(t, svc.Logout(sessionID, login.AccessToken))
+
+	_, err = svc.RefreshToken(login.RefreshToken)
+	require.Error(t, err)
+}
+
+func TestPasswordChangeInvalidatesRefreshToken(t *testing.T) {
+	svc, repo, _ := newAuthTestService(t)
+	login := createVerifiedLogin(t, svc, repo, "password-change@example.com", "password123")
+	user, err := repo.GetUserByEmail("password-change@example.com")
+	require.NoError(t, err)
+
+	require.NoError(t, svc.ChangePassword(user.ID, "password123", "newpassword123"))
+	_, err = svc.RefreshToken(login.RefreshToken)
+	require.Error(t, err)
+}
+
+func TestPasswordResetInvalidatesRefreshToken(t *testing.T) {
+	svc, repo, _ := newAuthTestService(t)
+	login := createVerifiedLogin(t, svc, repo, "password-reset@example.com", "password123")
+
+	resetToken, err := svc.RequestPasswordReset("password-reset@example.com")
+	require.NoError(t, err)
+	require.NotEmpty(t, resetToken)
+	require.NoError(t, svc.ResetPassword(resetToken, "newpassword123"))
+
+	_, err = svc.RefreshToken(login.RefreshToken)
+	require.Error(t, err)
 }
 
 func TestLoginRejectsUnverifiedUser(t *testing.T) {

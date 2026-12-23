@@ -20,6 +20,10 @@ import {
 import { useState } from 'react';
 import { useStore } from '@/lib/store/store';
 import DeleteProjectDialog from '@/components/projects/DeleteProjectDialog';
+import CreateProjectModal from '@/components/projects/CreateProjectModal';
+import ProjectFinancingTab from '@/components/projects/ProjectFinancingTab';
+import ProjectDocumentsTab from '@/components/projects/ProjectDocumentsTab';
+import { showSuccessToast, showErrorToast } from '@/lib/utils/toast';
 import TeamMembersList from '@/components/collaboration/TeamMembersList';
 import PendingInvitationsList from '@/components/collaboration/PendingInvitationsList';
 import InviteUserModal from '@/components/collaboration/InviteUserModal';
@@ -44,6 +48,7 @@ export default function ProjectDetailPage() {
   const [activeTab, setActiveTab] = useState('overview');
   const [showDeleteDialog, setShowDeleteDialog] = useState(false);
   const [showInviteModal, setShowInviteModal] = useState(false);
+  const [showEditModal, setShowEditModal] = useState(false);
 
   const setCurrentProjectId = useStore((s) => s.setCurrentProjectId);
   const resetCollaborationState = useStore((s) => s.resetCollaborationState);
@@ -137,6 +142,16 @@ export default function ProjectDetailPage() {
   }
 
   const project = selectedProject;
+  const canManageProject = members.some((m) => (ROLES_CAN_MANAGE as readonly string[]).includes(m.role));
+
+  const handleShare = async () => {
+    try {
+      await navigator.clipboard.writeText(window.location.href);
+      showSuccessToast('Project link copied to clipboard');
+    } catch {
+      showErrorToast('Failed to copy project link');
+    }
+  };
 
   // Metrics derived from project data
   const metrics = [
@@ -166,11 +181,19 @@ export default function ProjectDetailPage() {
             <Trash2 className="w-4 h-4 mr-2" />
             Delete
           </button>
-          <button className="px-4 py-2 border border-gray-300 text-gray-700 rounded-lg font-medium hover:bg-gray-50 transition-colors flex items-center">
-            <Edit className="w-4 h-4 mr-2" />
-            Edit
-          </button>
-          <button className="px-4 py-2 bg-emerald-600 text-white rounded-lg font-medium hover:bg-emerald-700 transition-colors flex items-center">
+          {canManageProject && (
+            <button
+              onClick={() => setShowEditModal(true)}
+              className="px-4 py-2 border border-gray-300 text-gray-700 rounded-lg font-medium hover:bg-gray-50 transition-colors flex items-center"
+            >
+              <Edit className="w-4 h-4 mr-2" />
+              Edit
+            </button>
+          )}
+          <button
+            onClick={handleShare}
+            className="px-4 py-2 bg-emerald-600 text-white rounded-lg font-medium hover:bg-emerald-700 transition-colors flex items-center"
+          >
             <Share2 className="w-4 h-4 mr-2" />
             Share
           </button>
@@ -368,27 +391,17 @@ export default function ProjectDetailPage() {
             </div>
           )}
 
-          {activeTab === 'documents' && (
-            <div className="text-center py-12">
-              <Edit className="w-12 h-12 text-gray-300 mx-auto mb-3" />
-              <h3 className="text-lg font-bold text-gray-900 mb-2">Project Documents</h3>
-              <p className="text-gray-600">No documents uploaded yet. Upload project documents to get started.</p>
-            </div>
-          )}
+          {activeTab === 'documents' && <ProjectDocumentsTab projectId={project.id} />}
 
           {activeTab === 'financing' && (
-            <div className="text-center py-12">
-              <Coins className="w-12 h-12 text-gray-300 mx-auto mb-3" />
-              <h3 className="text-lg font-bold text-gray-900 mb-2">Financing Overview</h3>
-              <p className="text-gray-600">Financing details and carbon credit tokenization info will appear here.</p>
-            </div>
+            <ProjectFinancingTab projectId={project.id} canManage={canManageProject} />
           )}
 
           {activeTab === 'team' && (
             <div className="space-y-6">
               <div className="flex items-center justify-between">
                 <h3 className="text-lg font-bold text-gray-900">Team</h3>
-                {members.some((m) => (ROLES_CAN_MANAGE as readonly string[]).includes(m.role)) && (
+                {canManageProject && (
                   <button
                     type="button"
                     onClick={() => setShowInviteModal(true)}
@@ -404,7 +417,7 @@ export default function ProjectDetailPage() {
               </div>
               <div>
                 <h4 className="text-sm font-medium text-gray-700 mb-2">Members</h4>
-                <TeamMembersList projectId={project.id} canManage={members.some((m) => (ROLES_CAN_MANAGE as readonly string[]).includes(m.role))} />
+                <TeamMembersList projectId={project.id} canManage={canManageProject} />
               </div>
               <InviteUserModal projectId={project.id} isOpen={showInviteModal} onClose={() => setShowInviteModal(false)} />
             </div>
@@ -416,6 +429,16 @@ export default function ProjectDetailPage() {
           {activeTab === 'resources' && <ResourceLibrary projectId={project.id} />}
         </div>
       </div>
+
+      {/* Edit Modal */}
+      {showEditModal && (
+        <CreateProjectModal
+          isOpen={showEditModal}
+          project={project}
+          onSaved={() => fetchProjectById(project.id)}
+          onClose={() => setShowEditModal(false)}
+        />
+      )}
 
       {/* Delete Dialog */}
       {showDeleteDialog && (

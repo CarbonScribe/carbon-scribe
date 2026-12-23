@@ -28,6 +28,7 @@ func validProductionConfig() *Config {
 		Soroban: SorobanConfig{
 			RPCURL:            "https://soroban-rpc.mainnet.example.com",
 			NetworkPassphrase: "Public Global Stellar Network ; September 2015",
+			HorizonURL:        "https://horizon.mainnet.stellar.org",
 		},
 		CORS: CORSConfig{
 			AllowedOrigins: []string{"https://app.carbonscribe.io"},
@@ -198,6 +199,7 @@ func TestLoad_ValidProductionSecretsPassValidation(t *testing.T) {
 	t.Setenv("SETTINGS_ENCRYPTION_KEY_HEX", validEncryptionKeyHex)
 	t.Setenv("SOROBAN_RPC_URL", "https://soroban-rpc.mainnet.example.com")
 	t.Setenv("STELLAR_NETWORK_PASSPHRASE", "Public Global Stellar Network ; September 2015")
+	t.Setenv("STELLAR_HORIZON_URL", "https://horizon.mainnet.stellar.org")
 	t.Setenv("CORS_ALLOWED_ORIGINS", "https://app.carbonscribe.io")
 
 	cfg, err := Load()
@@ -215,6 +217,7 @@ func TestLoad_ProductionWithoutCORSOriginsFailsValidation(t *testing.T) {
 	t.Setenv("SETTINGS_ENCRYPTION_KEY_HEX", validEncryptionKeyHex)
 	t.Setenv("SOROBAN_RPC_URL", "https://soroban-rpc.mainnet.example.com")
 	t.Setenv("STELLAR_NETWORK_PASSPHRASE", "Public Global Stellar Network ; September 2015")
+	t.Setenv("STELLAR_HORIZON_URL", "https://horizon.mainnet.stellar.org")
 	t.Setenv("CORS_ALLOWED_ORIGINS", "")
 
 	cfg, err := Load()
@@ -282,11 +285,13 @@ func TestLoad_ProductionWithoutSorobanConfigFailsValidation(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, cfg.Soroban.RPCURL, "production must not fall back to a testnet default")
 	require.Empty(t, cfg.Soroban.NetworkPassphrase, "production must not fall back to a testnet default")
+	require.Empty(t, cfg.Soroban.HorizonURL, "production must not fall back to a testnet default")
 
 	err = cfg.Validate()
 	require.Error(t, err)
 	require.ErrorContains(t, err, "SOROBAN_RPC_URL")
 	require.ErrorContains(t, err, "STELLAR_NETWORK_PASSPHRASE")
+	require.ErrorContains(t, err, "STELLAR_HORIZON_URL")
 }
 
 // TestLoad_DevelopmentSorobanDefaultsApply (#794): development mode keeps
@@ -302,6 +307,7 @@ func TestLoad_DevelopmentSorobanDefaultsApply(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, DefaultSorobanTestnetRPCURL, cfg.Soroban.RPCURL)
 	require.Equal(t, DefaultTestnetPassphrase, cfg.Soroban.NetworkPassphrase)
+	require.Equal(t, DefaultHorizonTestnetURL, cfg.Soroban.HorizonURL)
 }
 
 // TestLoad_SorobanConfiguredValueIsNeverOverridden confirms an explicitly
@@ -313,11 +319,13 @@ func TestLoad_SorobanConfiguredValueIsNeverOverridden(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://user:password@localhost:5432/carbonscribe?sslmode=disable")
 	t.Setenv("SOROBAN_RPC_URL", "https://custom-rpc.example.com")
 	t.Setenv("STELLAR_NETWORK_PASSPHRASE", "Custom Passphrase")
+	t.Setenv("STELLAR_HORIZON_URL", "https://horizon.custom.example.com")
 
 	cfg, err := Load()
 	require.NoError(t, err)
 	require.Equal(t, "https://custom-rpc.example.com", cfg.Soroban.RPCURL)
 	require.Equal(t, "Custom Passphrase", cfg.Soroban.NetworkPassphrase)
+	require.Equal(t, "https://horizon.custom.example.com", cfg.Soroban.HorizonURL)
 }
 
 // TestLoad_DevelopmentDefaultsPassValidation confirms local development can
@@ -332,5 +340,47 @@ func TestLoad_DevelopmentDefaultsPassValidation(t *testing.T) {
 	cfg, err := Load()
 	require.NoError(t, err)
 	require.Equal(t, DefaultJWTSecret, cfg.Auth.JWTSecret)
+	require.NoError(t, cfg.Validate())
+}
+
+func TestLoad_SecurityHSTSOnHTTPSConfig(t *testing.T) {
+	t.Setenv("DEBUG", "true")
+	t.Setenv("SERVER_MODE", "development")
+	t.Setenv("DATABASE_URL", "postgres://user:password@localhost:5432/carbonscribe?sslmode=disable")
+
+	t.Setenv("SECURITY_HSTS_ON_HTTPS", "")
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.True(t, cfg.Security.HSTSOnHTTPS)
+
+	t.Setenv("SECURITY_HSTS_ON_HTTPS", "false")
+	cfg, err = Load()
+	require.NoError(t, err)
+	require.False(t, cfg.Security.HSTSOnHTTPS)
+}
+
+func TestLoad_InventoryUseMockValidation(t *testing.T) {
+	t.Setenv("DEBUG", "false")
+	t.Setenv("SERVER_MODE", "production")
+	t.Setenv("DATABASE_URL", "postgres://app_rw:s3cr3t-password@db.internal:5432/carbonscribe?sslmode=require")
+	t.Setenv("JWT_SECRET", strings.Repeat("b", MinJWTSecretLength))
+	t.Setenv("SETTINGS_ENCRYPTION_KEY_HEX", validEncryptionKeyHex)
+	t.Setenv("SOROBAN_RPC_URL", "https://soroban-rpc.mainnet.example.com")
+	t.Setenv("STELLAR_NETWORK_PASSPHRASE", "Public Global Stellar Network ; September 2015")
+	t.Setenv("CORS_ALLOWED_ORIGINS", "https://app.carbonscribe.io")
+	t.Setenv("CARBON_ASSET_CONTRACT_ID", "CAW7LUESK5RWH75W7IL64HYREFM5CPSFASBVVPVO2XOBC6AKHW4WJ6TM")
+	t.Setenv("INVENTORY_USE_MOCK", "true")
+
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.True(t, cfg.Soroban.InventoryUseMock)
+	require.Equal(t, "CAW7LUESK5RWH75W7IL64HYREFM5CPSFASBVVPVO2XOBC6AKHW4WJ6TM", cfg.Soroban.CarbonAssetContract)
+	require.ErrorContains(t, cfg.Validate(), "INVENTORY_USE_MOCK")
+
+	t.Setenv("DEBUG", "true")
+	t.Setenv("SERVER_MODE", "development")
+	cfg, err = Load()
+	require.NoError(t, err)
+	require.True(t, cfg.Soroban.InventoryUseMock)
 	require.NoError(t, cfg.Validate())
 }

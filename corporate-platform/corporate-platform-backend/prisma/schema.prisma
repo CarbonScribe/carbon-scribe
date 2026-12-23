@@ -229,6 +229,12 @@ model Retirement {
   transactionHash String?
   transactionUrl  String?
   verifiedAt      DateTime?
+  // simulated | pending | confirmed | failed — see #915. `simulated` means no
+  // real on-chain call was made (STELLAR_SIGNING_MODE=simulate); `pending`
+  // means a real call was submitted but not yet confirmed by the reconciliation
+  // sweep (#515); `confirmed` means it was; `failed` means the chain rejected it.
+  chainStatus String  @default("simulated")
+  isSimulated Boolean @default(true)
 
   // Metadata
   retiredAt DateTime @default(now())
@@ -704,11 +710,13 @@ model Bid {
   bidPrice  Float
   quantity  Int
   status    String
+  idempotencyKey String?
   createdAt DateTime @default(now())
 
   @@index([auctionId])
   @@index([companyId])
   @@index([userId])
+  @@unique([auctionId, userId, idempotencyKey])
 }
 
 model RetirementSchedule {
@@ -730,6 +738,7 @@ model RetirementSchedule {
   nextRunDate      DateTime
   timezone         String?
   isActive         Boolean             @default(true)
+  pausedReason     String?
   createdAt        DateTime            @default(now())
   updatedAt        DateTime            @updatedAt
   lastRunDate      DateTime?
@@ -737,6 +746,10 @@ model RetirementSchedule {
   runCount         Int                 @default(0)
   notifyBefore     Int?
   notifyAfter      Boolean             @default(true)
+  /// Execution lease (#814): set atomically by the runner instance that
+  /// claims this schedule; a run is only started when it is null or expired.
+  lockedUntil      DateTime?
+  lockedBy         String?
   executions       ScheduleExecution[]
   batchRetirements BatchRetirement[]
 
@@ -759,8 +772,13 @@ model ScheduleExecution {
   amountRetired Int?
   retirementIds String[]
   errorMessage  String?
+  errorCategory String?
   retryCount    Int                @default(0)
   nextRetryDate DateTime?
+  /// Retry lease (#814): claimed atomically so a failed execution is retried
+  /// by exactly one runner instance.
+  lockedUntil   DateTime?
+  lockedBy      String?
   batchItems    BatchRetirement[]
 
   @@index([scheduleId])

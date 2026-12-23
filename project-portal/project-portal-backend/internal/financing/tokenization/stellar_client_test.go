@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/stellar/go/clients/horizonclient"
+	"github.com/stellar/go/keypair"
 	"github.com/stellar/go/xdr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -61,4 +63,38 @@ func TestBuildMetadataValIncludesMethodology(t *testing.T) {
 func TestScAddressValRejectsInvalidAddress(t *testing.T) {
 	_, err := scAddressVal("NOT_A_STELLAR_ADDRESS")
 	require.Error(t, err)
+}
+
+func TestNewClientFromEnv_UsesResolvedNetworkConfig(t *testing.T) {
+	kp, err := keypair.Random()
+	require.NoError(t, err)
+	t.Setenv("CARBON_ASSET_AUTHORITY_SECRET_KEY", kp.Seed())
+	t.Setenv("STELLAR_SECRET_KEY", "")
+	t.Setenv("CARBON_ASSET_USE_MOCK", "false")
+
+	client, err := NewClientFromEnv("https://rpc.example.com", "Configured Passphrase", "https://horizon.example.com")
+	require.NoError(t, err)
+	realClient, ok := client.(*RealStellarClient)
+	require.True(t, ok)
+	assert.Equal(t, "https://rpc.example.com", realClient.rpcURL)
+	assert.Equal(t, "Configured Passphrase", realClient.networkPassphrase)
+	horizon, ok := realClient.horizon.(*horizonclient.Client)
+	require.True(t, ok)
+	assert.Equal(t, "https://horizon.example.com", horizon.HorizonURL)
+}
+
+func TestNewClientFromEnv_ProductionRequiresResolvedNetworkConfig(t *testing.T) {
+	t.Setenv("CARBON_ASSET_USE_MOCK", "false")
+	for _, tt := range []struct {
+		name, rpcURL, networkPassphrase, horizonURL, want string
+	}{
+		{name: "missing RPC URL", networkPassphrase: "pass", horizonURL: "https://horizon.example.com", want: "SOROBAN_RPC_URL"},
+		{name: "missing passphrase", rpcURL: "https://rpc.example.com", horizonURL: "https://horizon.example.com", want: "STELLAR_NETWORK_PASSPHRASE"},
+		{name: "missing Horizon URL", rpcURL: "https://rpc.example.com", networkPassphrase: "pass", want: "STELLAR_HORIZON_URL"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := NewClientFromEnv(tt.rpcURL, tt.networkPassphrase, tt.horizonURL)
+			require.ErrorContains(t, err, tt.want)
+		})
+	}
 }

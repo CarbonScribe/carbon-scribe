@@ -25,4 +25,8 @@ pub enum ContractError {
     BatchTooLarge = 9,
     /// token_ids and tx_hashes have different lengths in a batch call.
     BatchLengthMismatch = 10,
+    /// The provided retirement reason is empty/whitespace-only, exceeds
+    /// MAX_REASON_LEN bytes, is not valid UTF-8, or contains control characters
+    /// or Unicode line/paragraph separators.
+    InvalidReason = 11,
 }

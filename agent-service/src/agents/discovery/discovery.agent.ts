@@ -1,4 +1,5 @@
 import { betaZodOutputFormat } from "@anthropic-ai/sdk/helpers/beta/zod";
+import type { BetaMessage } from "@anthropic-ai/sdk/resources/beta.js";
 import { z } from "zod";
 import { env } from "../../config/env.js";
 import { anthropic, DEFAULT_MODEL } from "../../llm/client.js";
@@ -24,10 +25,15 @@ import type {
 } from "../../shared/types/agent.types.js";
 import { AgentCitationSchema } from "../../shared/types/agent.types.js";
 import { discoveryTools } from "./discovery.tools.js";
+import { cachedSystem } from "../../shared/llm/prompt-cache.js";
+import { getRequestId } from "../../shared/context/request-context.js";
+import { getRequestContext } from "../../shared/context/request-context.js";
 
 const SYSTEM_PROMPT = `You are the credit-discovery agent for CarbonScribe's corporate marketplace.
-Given a buyer's stated goals (budget, sector, co-benefit priorities, compliance framework),
-search the marketplace and produce a shortlist of carbon credits with a short justification
+Given a buyer's stated goals (methodology, maximum price per tonne, country, vintage range,
+SDG co-benefits, and any compliance framework), search the marketplace using its supported
+filters. A supplied compliance framework is not applied as a marketplace filter, so be
+transparent about that limitation. Produce a shortlist of credits with a short justification
 for each. Always cite the specific credit records you relied on. Never claim a credit is
 "the best" without pointing to the data that supports it — this output feeds a compliance
 review, not just a recommendation widget.`;
@@ -61,20 +67,24 @@ interface ToolCallRecord {
 export async function runDiscoveryAgent(
   req: AgentRunRequest,
 ): Promise<AgentRunResult> {
-  const runner = anthropic.beta.messages.toolRunner({
-    model: DEFAULT_MODEL,
-    max_tokens: 16000,
-    max_iterations: env.agentMaxIterations,
-    system: SYSTEM_PROMPT,
-    tools: discoveryTools,
-    output_config: { format: outputFormat },
-    messages: [
-      {
-        role: "user",
-        content: `Buyer request (JSON):\n${JSON.stringify(req.input, null, 2)}`,
-      },
-    ],
-  });
+  const requestSignal = getRequestContext()?.abortController.signal;
+  const runner = anthropic.beta.messages.toolRunner(
+    {
+      model: DEFAULT_MODEL,
+      max_tokens: 16000,
+      max_iterations: env.agentMaxIterations,
+      system: cachedSystem(SYSTEM_PROMPT, discoveryTools),
+      tools: discoveryTools,
+      output_config: { format: outputFormat },
+      messages: [
+        {
+          role: "user",
+          content: `Buyer request (JSON):\n${JSON.stringify(req.input, null, 2)}`,
+        },
+      ],
+    },
+    requestSignal ? { signal: requestSignal } : undefined,
+  );
 
   function extractToolCalls(): ToolCallRecord[] {
     // First pass: collect every tool_result content block from user turns,
@@ -113,10 +123,21 @@ export async function runDiscoveryAgent(
     return calls;
   }
 
-  const budgetResult = await runWithTokenBudget(runner, {
-    maxTokensPerRun: env.agentMaxTokensPerRun,
-  });
-  const { message: finalMessage, cumulativeTokens } = budgetResult;
+  const budgetResult = await runWithTokenBudget(
+    runner as unknown as AsyncIterable<BetaMessage>,
+    {
+      maxTokensPerRun: env.agentMaxTokensPerRun,
+    },
+  );
+  const {
+    message: finalMessage,
+    cumulativeTokens,
+    inputTokens,
+    outputTokens,
+    cacheCreationInputTokens,
+    cacheReadInputTokens,
+    iterations,
+  } = budgetResult;
 
   if (budgetResult.error) {
     const classified = classifyAnthropicError(
@@ -221,9 +242,24 @@ export async function runDiscoveryAgent(
     requestedBy: req.requestedBy,
     toolCalls,
     status,
+    transportRequestId: getRequestId() ?? req.requestId,
+    model: DEFAULT_MODEL,
+    inputTokens,
+    outputTokens,
+    cacheCreationInputTokens,
+    cacheReadInputTokens,
+    cumulativeTokens,
+    iterations,
   });
   logger.info(
-    { agent: "discovery", requestId: req.requestId, status, cumulativeTokens },
+    {
+      agent: "discovery",
+      requestId: req.requestId,
+      status,
+      cumulativeTokens,
+      cacheCreationInputTokens,
+      cacheReadInputTokens,
+    },
     "agent run token usage",
   );
 
@@ -245,6 +281,8 @@ async function failRun(
   message: string,
   cumulativeTokens: number,
   errorInfo?: { category: ErrorCategory; retryable: boolean },
+  cacheCreationInputTokens = 0,
+  cacheReadInputTokens = 0,
 ): Promise<AgentRunResult> {
   await auditLog.record({
     timestamp: new Date().toISOString(),
@@ -260,6 +298,8 @@ async function failRun(
       requestId: req.requestId,
       status: "failed",
       cumulativeTokens,
+      cacheCreationInputTokens,
+      cacheReadInputTokens,
     },
     "agent run token usage",
   );

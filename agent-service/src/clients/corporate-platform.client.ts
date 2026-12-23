@@ -1,4 +1,8 @@
 import axios from "axios";
+import {
+  getRequestContext,
+  getRequestId,
+} from "../shared/context/request-context.js";
 import { z } from "zod";
 import { env } from "../config/env.js";
 import { signServiceToken } from "../shared/auth/service-token.js";
@@ -24,6 +28,7 @@ import { mockPortfolio } from "./corporate-platform.client.fixtures.js";
 // a matching service-token guard before these credentials are authenticated.
 const http = axios.create({
   baseURL: env.corporatePlatformBaseUrl,
+  timeout: env.upstreamHttpTimeoutMs,
 });
 
 http.interceptors.request.use((config) => {
@@ -31,6 +36,9 @@ http.interceptors.request.use((config) => {
     throw new Error("Missing required env var: AGENT_SERVICE_JWT_SECRET");
   }
 
+  const requestId = getRequestId();
+  config.signal ??= getRequestContext()?.abortController.signal;
+  if (requestId) config.headers["x-request-id"] = requestId;
   config.headers.Authorization = `Bearer ${signServiceToken(
     "agent-service",
     env.agentServiceJwtSecret,
@@ -93,6 +101,108 @@ export type PortfolioHolding = z.infer<typeof PortfolioHoldingSchema>;
 export type Portfolio = z.infer<typeof PortfolioSchema>;
 export type { ClientCallOptions };
 
+export interface MarketplaceCreditFilters {
+  query?: string;
+  projectName?: string;
+  country?: string;
+  methodology?: string;
+  standard?: string;
+  sdgs?: number[];
+  vintageFrom?: number;
+  vintageTo?: number;
+  priceMin?: number;
+  priceMax?: number;
+  sortBy?: "price" | "vintage" | "popularity" | "createdAt";
+  sortOrder?: "asc" | "desc";
+  page?: number;
+  limit?: number;
+}
+
+export class MarketplaceRateLimitError extends Error {
+  constructor(public retryAfterSeconds?: number) {
+    super("Corporate platform marketplace search was rate limited");
+    this.name = "MarketplaceRateLimitError";
+  }
+}
+
+const MarketplaceCreditSchema = z
+  .object({
+    id: z.string(),
+    projectId: z.string(),
+    projectName: z.string(),
+    companyId: z.string().nullable().optional(),
+    pricePerTon: z.number(),
+    availableAmount: z.number(),
+    status: z.string().optional(),
+    methodology: z.string().nullable().optional(),
+    vintage: z.number().int().nullable().optional(),
+    verificationStandard: z.string().nullable().optional(),
+    country: z.string().nullable().optional(),
+    sdgs: z.array(z.number()).optional(),
+  })
+  .passthrough();
+
+const MarketplaceSearchResponseSchema = z.object({
+  data: z.array(MarketplaceCreditSchema),
+  total: z.number().int().nonnegative(),
+  page: z.number().int().positive(),
+  limit: z.number().int().positive(),
+  facets: z.object({
+    countries: z
+      .array(
+        z.object({
+          value: z.union([z.string(), z.number()]),
+          count: z.number(),
+        }),
+      )
+      .optional(),
+    methodologies: z
+      .array(
+        z.object({
+          value: z.union([z.string(), z.number()]),
+          count: z.number(),
+        }),
+      )
+      .optional(),
+    standards: z
+      .array(
+        z.object({
+          value: z.union([z.string(), z.number()]),
+          count: z.number(),
+        }),
+      )
+      .optional(),
+    sdgs: z
+      .array(
+        z.object({
+          value: z.union([z.string(), z.number()]),
+          count: z.number(),
+        }),
+      )
+      .optional(),
+    vintageYears: z
+      .array(
+        z.object({
+          value: z.union([z.string(), z.number()]),
+          count: z.number(),
+        }),
+      )
+      .optional(),
+    priceRange: z
+      .object({
+        min: z.number().optional(),
+        max: z.number().optional(),
+        median: z.number().optional(),
+      })
+      .optional(),
+  }),
+});
+
+export type MarketplaceCredit = z.infer<typeof MarketplaceCreditSchema>;
+export type MarketplaceSearchResult = z.infer<
+  typeof MarketplaceSearchResponseSchema
+>;
+
 /**
  * Fetch a company's current carbon credit portfolio.
  *
@@ -120,7 +230,7 @@ async function getPortfolio(
   companyId: string,
   options: ClientCallOptions = {},
 ): Promise<Portfolio> {
-  if (env.mockUpstreams) {
+  if (env.mockCorporatePlatform) {
     return { ...mockPortfolio, companyId };
   }
 
@@ -149,7 +259,60 @@ async function getPortfolio(
   return result.data.data;
 }
 
+async function listMarketplaceCredits(
+  filters: MarketplaceCreditFilters = {},
+  options: ClientCallOptions = {},
+): Promise<MarketplaceSearchResult> {
+  if (env.mockCorporatePlatform) {
+    const { mockMarketplaceSearchResult } =
+      await import("./corporate-platform.client.fixtures.js");
+    return mockMarketplaceSearchResult;
+  }
+
+  const params: Record<string, string | number | number[]> = {};
+  for (const [key, value] of Object.entries(filters)) {
+    if (value !== undefined) params[key] = value as string | number | number[];
+  }
+  const context: CallContext = {
+    clientName: "corporate-platform",
+    operation: "listMarketplaceCredits",
+    method: "GET",
+    path: "/api/v1/marketplace/search",
+    requestId: options.requestId,
+  };
+
+  let response;
+  try {
+    response = await requestWithLogging(context, () =>
+      http.get(context.path, { params, paramsSerializer: { indexes: null } }),
+    );
+  } catch (error) {
+    if (axios.isAxiosError(error) && error.response?.status === 429) {
+      const header = error.response.headers?.["retry-after"];
+      const retryAfterSeconds =
+        typeof header === "string" ? Number(header) : undefined;
+      throw new MarketplaceRateLimitError(
+        Number.isFinite(retryAfterSeconds) ? retryAfterSeconds : undefined,
+      );
+    }
+    throw error;
+  }
+
+  const result = MarketplaceSearchResponseSchema.safeParse(response.data);
+  if (!result.success) {
+    logSchemaValidationError(
+      context,
+      response.status,
+      response.data,
+      result.error,
+    );
+    throw result.error;
+  }
+  return result.data;
+}
+
 export const corporatePlatformClient = {
   http,
   getPortfolio,
+  listMarketplaceCredits,
 };

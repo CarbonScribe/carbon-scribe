@@ -2,13 +2,17 @@ package minting
 
 import (
 	"context"
+	"database/sql"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/stellar/go/keypair"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+
+	"carbon-scribe/project-portal/project-portal-backend/internal/geospatial"
 )
 
 // fakeContractClient is an explicit test double injected directly via
@@ -22,6 +26,15 @@ type fakeContractClient struct {
 
 func (f *fakeContractClient) Mint(ctx context.Context, owner string, metadata CarbonAssetMetadata) (int, string, error) {
 	return f.tokenID, f.txHash, f.err
+}
+
+type fakeBoundaryRepository struct {
+	boundary *geospatial.ProjectGeometry
+	err      error
+}
+
+func (f *fakeBoundaryRepository) GetProjectGeometry(context.Context, uuid.UUID) (*geospatial.ProjectGeometry, error) {
+	return f.boundary, f.err
 }
 
 func clearMintingEnv(t *testing.T) {
@@ -80,18 +93,30 @@ func TestMockMinting(t *testing.T) {
 
 func TestNewServicePanicsOnNilClient(t *testing.T) {
 	assert.Panics(t, func() {
-		NewService(nil, nil, nil, "Test Passphrase")
+		NewService(nil, nil, nil, "Test Passphrase", &fakeBoundaryRepository{})
 	})
 }
 
 func TestNewServiceAcceptsExplicitClientInjection(t *testing.T) {
 	client := &fakeContractClient{tokenID: 7, txHash: "REAL_TX_HASH"}
-	svc := NewService(nil, client, nil, "Test Passphrase")
+	svc := NewService(nil, client, nil, "Test Passphrase", &fakeBoundaryRepository{})
 	assert.NotNil(t, svc)
 
 	impl, ok := svc.(*service)
 	assert.True(t, ok)
 	assert.Same(t, CarbonAssetContractClient(client), impl.contractClient)
+}
+
+func TestLoadCanonicalBoundaryFailsWhenProjectHasNoBoundary(t *testing.T) {
+	projectID := uuid.New()
+	svc := NewService(nil, &fakeContractClient{}, nil, "test-network", &fakeBoundaryRepository{err: sql.ErrNoRows})
+
+	boundary, canonical, hash, err := svc.(*service).loadCanonicalBoundary(context.Background(), projectID)
+
+	assert.ErrorContains(t, err, "has no registered boundary")
+	assert.Nil(t, boundary)
+	assert.Nil(t, canonical)
+	assert.Zero(t, hash)
 }
 
 func TestNewContractClientFromEnv_NoKeyConfigured_NeverImplicitlyMocks(t *testing.T) {
@@ -146,8 +171,29 @@ func TestNewContractClientFromEnv_ValidKey_ReturnsRealClient(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NotNil(t, client)
 	assert.False(t, isMockContractClient(client))
-	_, ok := client.(*realContractClient)
+	realClient, ok := client.(*realContractClient)
 	assert.True(t, ok)
+	assert.Equal(t, "https://rpc.example.com", realClient.rpcURL)
+	assert.Equal(t, "Test Passphrase", realClient.networkPassphrase)
+}
+
+func TestNewContractClientFromEnv_ProductionRequiresResolvedNetworkConfig(t *testing.T) {
+	clearMintingEnv(t)
+	kp, err := keypair.Random()
+	require.NoError(t, err)
+	t.Setenv("CARBON_ASSET_AUTHORITY_SECRET_KEY", kp.Seed())
+
+	for _, tt := range []struct {
+		name, rpcURL, networkPassphrase, want string
+	}{
+		{name: "missing RPC URL", networkPassphrase: "pass", want: "SOROBAN_RPC_URL"},
+		{name: "missing passphrase", rpcURL: "https://rpc.example.com", want: "STELLAR_NETWORK_PASSPHRASE"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := NewContractClientFromEnv(true, tt.rpcURL, tt.networkPassphrase)
+			require.ErrorContains(t, err, tt.want)
+		})
+	}
 }
 
 // #695: the Soroban RPC client must propagate trace context on its

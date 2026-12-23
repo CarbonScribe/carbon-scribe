@@ -3,7 +3,8 @@
  * All requests include the JWT from localStorage (key: "access_token").
  */
 
-import { getAccessToken } from '@/lib/auth/token-storage';
+import { authorizedFetch } from '@/lib/api/authorizedFetch';
+import { apiUrl } from '@/lib/api/api-url';
 import type {
   TeamMember,
   TeamRole,
@@ -15,20 +16,13 @@ import type {
   InviteMemberPayload,
 } from '@/types/team'
 
-const BASE_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000'
-const TEAM_BASE = `${BASE_URL}/api/v1/team`
-
-function getAuthHeaders(): HeadersInit {
-  const token =
-    getAccessToken()
-  return {
-    'Content-Type': 'application/json',
-    ...(token ? { Authorization: `Bearer ${token}` } : {}),
-  }
-}
+const TEAM_BASE = apiUrl('/team')
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, { ...init, headers: getAuthHeaders() })
+  const res = await authorizedFetch(url, {
+    ...init,
+    headers: { 'Content-Type': 'application/json', ...init?.headers },
+  })
   if (!res.ok) {
     const body = await res.json().catch(() => ({}))
     throw new Error(body?.message ?? `Request failed: ${res.status}`)

@@ -157,6 +157,9 @@ curl -X POST http://localhost:8080/api/v1/auth/refresh \
   -d '{"refresh_token": "YOUR_REFRESH_TOKEN"}'
 ```
 
+The response contains a new `access_token` and `refresh_token`. Store both and
+discard the submitted refresh token; using it again revokes that session.
+
 ### 7. Change Password
 ```bash
 curl -X POST http://localhost:8080/api/v1/auth/change-password \
@@ -275,7 +278,7 @@ Key tables:
    ↓
 4. Token expires → Use Refresh Token
    ↓
-5. Get new Access Token
+5. Get new Access Token and Refresh Token; replace both stored tokens
    ↓
 6. Continue using new token
    ↓

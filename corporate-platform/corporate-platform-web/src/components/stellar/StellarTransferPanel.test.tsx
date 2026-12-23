@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import StellarTransferPanel from '@/components/stellar/StellarTransferPanel'
 import type { StellarApiClient } from '@/lib/api/stellar'
 import type { TransferHistoryQuery } from '@/types/stellar'
+import { encodeStellarAddress } from '@/lib/stellar/address'
 
 function buildClient(overrides?: Partial<StellarApiClient>): StellarApiClient {
   return {
@@ -184,6 +185,109 @@ describe('StellarTransferPanel', () => {
       expect(getTransferHistory).toHaveBeenLastCalledWith(
         expect.objectContaining({ page: 2 }),
       )
+    })
+  })
+
+  describe('batch transfers (#909)', () => {
+    const account1 = encodeStellarAddress('account', new Uint8Array(32).fill(1))
+    const account2 = encodeStellarAddress('account', new Uint8Array(32).fill(2))
+    const contract1 = encodeStellarAddress('contract', new Uint8Array(32).fill(3))
+
+    it('shows a review step with count/total/destinations before submitting a CSV batch, then submits only on confirmation', async () => {
+      const batchTransfer = vi.fn().mockResolvedValue([
+        {
+          id: 'tr_9',
+          purchaseId: 'order-1',
+          companyId: 'corp_1',
+          projectId: 'proj_1',
+          amount: 10,
+          status: 'PENDING',
+          transactionHash: null,
+          errorMessage: null,
+          confirmedAt: null,
+        },
+      ])
+      const client = buildClient({ batchTransfer })
+      render(<StellarTransferPanel client={client} defaultCompanyId="corp_1" />)
+
+      const csv = [
+        'purchaseId,companyId,projectId,amount,contractId,fromAddress,toAddress',
+        `order-1,corp_1,proj_1,10,${contract1},${account1},${account2}`,
+      ].join('\n')
+      const file = new File([csv], 'batch.csv', { type: 'text/csv' })
+      fireEvent.change(screen.getByLabelText('Batch transfer CSV file'), { target: { files: [file] } })
+
+      expect(await screen.findByText(/review before submitting/i)).toBeInTheDocument()
+      expect(screen.getByText(/1 transfer\(s\) · total amount 10/i)).toBeInTheDocument()
+      expect(batchTransfer).not.toHaveBeenCalled()
+
+      fireEvent.click(screen.getByRole('button', { name: /confirm & submit batch/i }))
+
+      await waitFor(() => expect(batchTransfer).toHaveBeenCalledWith({
+        transfers: [
+          {
+            purchaseId: 'order-1',
+            companyId: 'corp_1',
+            projectId: 'proj_1',
+            amount: 10,
+            contractId: contract1,
+            fromAddress: account1,
+            toAddress: account2,
+          },
+        ],
+      }))
+    })
+
+    it('shows a friendly per-row error instead of submitting an invalid batch', async () => {
+      const batchTransfer = vi.fn()
+      const client = buildClient({ batchTransfer })
+      render(<StellarTransferPanel client={client} defaultCompanyId="corp_1" />)
+
+      const csv = [
+        'purchaseId,companyId,projectId,amount,contractId,fromAddress,toAddress',
+        `order-1,corp_1,proj_1,10,${contract1},not-a-real-address,${account2}`,
+      ].join('\n')
+      const file = new File([csv], 'batch.csv', { type: 'text/csv' })
+      fireEvent.change(screen.getByLabelText('Batch transfer CSV file'), { target: { files: [file] } })
+
+      expect(await screen.findByText(/row 1:/i)).toBeInTheDocument()
+      expect(screen.getByText(/invalid stellar address/i)).toBeInTheDocument()
+      expect(screen.queryByText(/review before submitting/i)).not.toBeInTheDocument()
+      expect(batchTransfer).not.toHaveBeenCalled()
+    })
+
+    it('blocks a batch over the size limit with guidance instead of submitting it', async () => {
+      const batchTransfer = vi.fn()
+      const client = buildClient({ batchTransfer })
+      render(<StellarTransferPanel client={client} defaultCompanyId="corp_1" />)
+
+      fireEvent.click(screen.getByRole('button', { name: /advanced: paste raw json/i }))
+      const items = Array.from({ length: 101 }, (_, i) => ({
+        purchaseId: `order-${i}`,
+        companyId: 'corp_1',
+        projectId: 'proj_1',
+        amount: 1,
+        contractId: contract1,
+        fromAddress: account1,
+        toAddress: account2,
+      }))
+      fireEvent.change(screen.getByPlaceholderText(/purchaseId/), { target: { value: JSON.stringify(items) } })
+      fireEvent.click(screen.getByRole('button', { name: /preview batch/i }))
+
+      expect(await screen.findByText(/exceeds the limit of 100/i)).toBeInTheDocument()
+      expect(batchTransfer).not.toHaveBeenCalled()
+    })
+
+    it('surfaces a friendly message for malformed JSON in the advanced input, not a raw SyntaxError', async () => {
+      const client = buildClient()
+      render(<StellarTransferPanel client={client} defaultCompanyId="corp_1" />)
+
+      fireEvent.click(screen.getByRole('button', { name: /advanced: paste raw json/i }))
+      fireEvent.change(screen.getByPlaceholderText(/purchaseId/), { target: { value: '[{bad json}]' } })
+      fireEvent.click(screen.getByRole('button', { name: /preview batch/i }))
+
+      expect(await screen.findByText(/invalid json/i)).toBeInTheDocument()
+      expect(screen.queryByText(/^unexpected token/i)).not.toBeInTheDocument()
     })
   })
 

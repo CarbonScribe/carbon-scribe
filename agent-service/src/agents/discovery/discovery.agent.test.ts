@@ -9,17 +9,12 @@ vi.mock("../../shared/audit/audit-log.service.js", () => ({
   truncateToolOutput: (output: unknown) => output,
 }));
 
-const toolRunnerMock = vi.fn();
-vi.mock("../../llm/client.js", () => ({
-  anthropic: {
-    beta: {
-      messages: {
-        toolRunner: (...args: unknown[]) => toolRunnerMock(...args),
-      },
-    },
-  },
-  DEFAULT_MODEL: "claude-opus-5",
-}));
+import {
+  toolRunnerMock,
+  buildAnthropicClientModule,
+} from "../../test-utils/anthropic-client.double.js";
+
+vi.mock("../../llm/client.js", () => buildAnthropicClientModule());
 
 // A small, deterministic token budget so budget-exceeded tests don't need
 // unrealistically large usage figures to trip it (#701). Iteration count is
@@ -101,7 +96,14 @@ describe("runDiscoveryAgent", () => {
     expect(toolRunnerMock).toHaveBeenCalledTimes(1);
     const params = toolRunnerMock.mock.calls[0]![0];
     expect(params.model).toBe("claude-opus-5");
-    expect(params.system).toContain("credit-discovery agent");
+    expect(Array.isArray(params.system)).toBe(true);
+    expect(params.system[0]).toEqual(
+      expect.objectContaining({
+        type: "text",
+        text: expect.stringContaining("credit-discovery agent"),
+        cache_control: { type: "ephemeral" },
+      }),
+    );
     expect(params.tools.map((t: { name: string }) => t.name)).toContain(
       "search_marketplace_credits",
     );

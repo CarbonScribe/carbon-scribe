@@ -41,13 +41,21 @@ export async function startLoadTestServer(
   const mockAnthropic = createMockAnthropicClient({ latencyMs });
   setAnthropicClient(mockAnthropic);
 
-  // Ensure serviceTokenSecrets has working secret
-  if (!env.serviceTokenSecrets["corporate-platform"]) {
-    env.serviceTokenSecrets["corporate-platform"] = jwtSecret;
-  }
-  if (!env.serviceTokenSecrets["project-portal"]) {
-    env.serviceTokenSecrets["project-portal"] = jwtSecret;
-  }
+  const previousServiceTokenSecrets = { ...env.serviceTokenSecrets };
+  env.serviceTokenSecrets["corporate-platform"] = jwtSecret;
+  env.serviceTokenSecrets["project-portal"] = jwtSecret;
+
+  // The agent-facing rate limiter (#831) is sized for real production
+  // traffic (60/min by default), not a concurrent throughput benchmark —
+  // raise it here so a load test measures server capacity instead of
+  // immediately tripping the limiter under concurrency.
+  env.agentRateLimitPerMinute = Number.MAX_SAFE_INTEGER;
+  env.agentRateLimits = {
+    discovery: Number.MAX_SAFE_INTEGER,
+    "pdd-draft": Number.MAX_SAFE_INTEGER,
+    "compliance-report": Number.MAX_SAFE_INTEGER,
+    "alert-triage": Number.MAX_SAFE_INTEGER,
+  };
 
   const app = createApp();
 
@@ -68,12 +76,16 @@ export async function startLoadTestServer(
     baseUrl,
     pool,
     close: async () => {
-      await new Promise<void>((resolve, reject) => {
-        server.close((err) => {
-          if (err) reject(err);
-          else resolve();
+      try {
+        await new Promise<void>((resolve, reject) => {
+          server.close((err) => {
+            if (err) reject(err);
+            else resolve();
+          });
         });
-      });
+      } finally {
+        Object.assign(env.serviceTokenSecrets, previousServiceTokenSecrets);
+      }
     },
   };
 }

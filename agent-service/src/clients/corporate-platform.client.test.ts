@@ -75,7 +75,7 @@ describe("corporatePlatformClient.getPortfolio", () => {
   });
 
   it("returns fixture data without HTTP calls when upstream fixture mode is enabled", async () => {
-    env.mockUpstreams = true;
+    env.mockCorporatePlatform = true;
     try {
       const result =
         await corporatePlatformClient.getPortfolio("company-fixture-1");
@@ -84,7 +84,7 @@ describe("corporatePlatformClient.getPortfolio", () => {
       expect(result.holdings).toHaveLength(2);
       expect(getMock).not.toHaveBeenCalled();
     } finally {
-      env.mockUpstreams = false;
+      env.mockCorporatePlatform = false;
     }
   });
 

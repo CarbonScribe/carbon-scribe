@@ -1,4 +1,5 @@
-import { getAccessToken } from '@/lib/auth/token-storage';
+import { authorizedFetch } from '@/lib/api/authorizedFetch';
+import { apiUrl } from '@/lib/api/api-url';
 import { ApiResponse, apiClient, ApiFetchOptions } from './api-client';
 import type {
   RetireCreditsPayload,
@@ -107,9 +108,7 @@ class RetirementService {
    * via fetch + Blob or window.open after setting the token in a cookie.
    */
   getCertificateDownloadUrl(retirementId: string): string {
-    const base =
-      process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api/v1';
-    return `${base}/retirements/${encodeURIComponent(retirementId)}/certificate`;
+    return apiUrl(`/retirements/${encodeURIComponent(retirementId)}/certificate`);
   }
 
   /**
@@ -145,13 +144,7 @@ class RetirementService {
    * Download retirement history as a CSV blob.
    */
   async exportCsv(): Promise<Blob | null> {
-    const token =
-      getAccessToken();
-    const base =
-      process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api/v1';
-    const res = await fetch(`${base}/retirements/export/csv`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
+    const res = await authorizedFetch(apiUrl('/retirements/export/csv'));
     if (!res.ok) return null;
     return res.blob();
   }

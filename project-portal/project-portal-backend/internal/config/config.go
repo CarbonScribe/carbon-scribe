@@ -23,12 +23,14 @@ const (
 	// characters here is a proxy for entropy in the common case.
 	MinJWTSecretLength = 32
 
-	// DefaultSorobanTestnetRPCURL and DefaultTestnetPassphrase (#794) are the
-	// single source of the Soroban testnet defaults, applied only in
-	// development/test mode (see Load) — minting/tokenization no longer
-	// declare their own copies of these.
+	// DefaultSorobanTestnetRPCURL, DefaultTestnetPassphrase, and
+	// DefaultHorizonTestnetURL (#893) are the single source of the Stellar
+	// testnet defaults, applied only in development/test mode (see Load) —
+	// minting/tokenization/methodology/payout no longer declare their own
+	// copies of these.
 	DefaultSorobanTestnetRPCURL = "https://soroban-testnet.stellar.org:443"
 	DefaultTestnetPassphrase    = "Test SDF Network ; September 2015"
+	DefaultHorizonTestnetURL    = "https://horizon-testnet.stellar.org"
 
 	// DefaultDevCORSOrigins (#798) is the single source of the local-frontend
 	// CORS allowlist, applied only in development mode (see Load) — there is
@@ -70,6 +72,7 @@ type Config struct {
 	RateLimit           RateLimitConfig
 	Soroban             SorobanConfig
 	CORS                CORSConfig
+	Security            SecurityConfig
 	Notifications       NotificationsConfig
 	MQTT                MQTTConfig
 	SES                 SESConfig
@@ -214,8 +217,18 @@ type RateLimitConfig struct {
 type SorobanConfig struct {
 	RPCURL              string
 	NetworkPassphrase   string
+	HorizonURL          string
 	CarbonAssetContract string
 	InventoryCacheTTL   string
+	InventoryUseMock    bool
+}
+
+// SecurityConfig holds HTTP security response header settings (#896).
+type SecurityConfig struct {
+	// HSTSOnHTTPS enables Strict-Transport-Security on HTTPS requests (via
+	// TLS or X-Forwarded-Proto: https) even outside production. Production
+	// mode (!Debug) always emits Strict-Transport-Security.
+	HSTSOnHTTPS bool
 }
 
 // CORSConfig holds the explicit cross-origin allowlist (#798). AllowedOrigins
@@ -271,13 +284,14 @@ func Load() (*Config, error) {
 	debug := os.Getenv("DEBUG") == "true" || os.Getenv("SERVER_MODE") == "development"
 	seedDevUsers := getEnvOrDefault("SEED_DEV_USERS", "true") == "true"
 
-	// Soroban RPC URL / network passphrase (#794): no testnet fallback is
-	// applied here when unset — only in development/test mode, with a
-	// warning, since a silent fallback in production is exactly how a real
+	// Soroban RPC URL / network passphrase / Horizon URL (#893) are resolved
+	// here, with testnet defaults only in development mode. A silent fallback
+	// in production is exactly how a real
 	// deployment ends up minting against testnet without anyone noticing.
-	// Validate() refuses to start in production when either is empty.
+	// Validate() refuses to start in production when any is empty.
 	sorobanRPCURL := os.Getenv("SOROBAN_RPC_URL")
 	sorobanNetworkPassphrase := os.Getenv("STELLAR_NETWORK_PASSPHRASE")
+	sorobanHorizonURL := os.Getenv("STELLAR_HORIZON_URL")
 	if debug {
 		if sorobanRPCURL == "" {
 			log.Println("⚠️  SOROBAN_RPC_URL not set — defaulting to Soroban testnet (development mode only)")
@@ -286,6 +300,10 @@ func Load() (*Config, error) {
 		if sorobanNetworkPassphrase == "" {
 			log.Println("⚠️  STELLAR_NETWORK_PASSPHRASE not set — defaulting to the testnet passphrase (development mode only)")
 			sorobanNetworkPassphrase = DefaultTestnetPassphrase
+		}
+		if sorobanHorizonURL == "" {
+			log.Println("⚠️  STELLAR_HORIZON_URL not set — defaulting to Horizon testnet (development mode only)")
+			sorobanHorizonURL = DefaultHorizonTestnetURL
 		}
 	}
 
@@ -411,11 +429,16 @@ func Load() (*Config, error) {
 		Soroban: SorobanConfig{
 			RPCURL:              sorobanRPCURL,
 			NetworkPassphrase:   sorobanNetworkPassphrase,
+			HorizonURL:          sorobanHorizonURL,
 			CarbonAssetContract: getEnvOrDefault("CARBON_ASSET_CONTRACT_ID", "CAW7LUESK5RWH75W7IL64HYREFM5CPSFASBVVPVO2XOBC6AKHW4WJ6TM"),
 			InventoryCacheTTL:   getEnvOrDefault("INVENTORY_CACHE_TTL", "5m"),
+			InventoryUseMock:    strings.EqualFold(strings.TrimSpace(os.Getenv("INVENTORY_USE_MOCK")), "true"),
 		},
 		CORS: CORSConfig{
 			AllowedOrigins: parsedCORSOrigins,
+		},
+		Security: SecurityConfig{
+			HSTSOnHTTPS: strings.EqualFold(strings.TrimSpace(getEnvOrDefault("SECURITY_HSTS_ON_HTTPS", "true")), "true"),
 		},
 		SES: SESConfig{
 			FromAddress: os.Getenv("SES_FROM_ADDRESS"),
@@ -496,14 +519,21 @@ func (c *Config) Validate() error {
 		problems = append(problems, fmt.Sprintf("SETTINGS_ENCRYPTION_KEY_HEX %v", err))
 	}
 
-	// Soroban RPC URL / network passphrase (#794) — minting silently
-	// defaulting to testnet in production is exactly the failure mode this
-	// guards against; Load only applies that default in development mode.
+	// Soroban RPC URL / network passphrase / Horizon URL (#893) —
+	// minting/methodology/payout silently defaulting to testnet in production
+	// is exactly the failure mode this guards against; Load only applies that
+	// default in development mode.
 	if strings.TrimSpace(c.Soroban.RPCURL) == "" {
 		problems = append(problems, "SOROBAN_RPC_URL must be set in production — there is no testnet fallback outside development mode")
 	}
 	if strings.TrimSpace(c.Soroban.NetworkPassphrase) == "" {
 		problems = append(problems, "STELLAR_NETWORK_PASSPHRASE must be set in production — there is no testnet fallback outside development mode")
+	}
+	if strings.TrimSpace(c.Soroban.HorizonURL) == "" {
+		problems = append(problems, "STELLAR_HORIZON_URL must be set in production — there is no testnet fallback outside development mode")
+	}
+	if c.Soroban.InventoryUseMock {
+		problems = append(problems, "INVENTORY_USE_MOCK=true is not permitted in production — configure SOROBAN_RPC_URL, STELLAR_NETWORK_PASSPHRASE, and CARBON_ASSET_CONTRACT_ID instead")
 	}
 
 	// CORS allowed origins (#798) — an empty allowlist is how the previous

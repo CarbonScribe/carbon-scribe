@@ -1,8 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AxiosHeaders } from "axios";
+import type { InternalAxiosRequestConfig } from "axios";
 import type { ConfirmAlertPayload } from "./project-portal.client.js";
 
 const getMock = vi.fn();
 const postMock = vi.fn();
+let requestInterceptor:
+  | ((config: InternalAxiosRequestConfig) => InternalAxiosRequestConfig)
+  | undefined;
 
 vi.mock("axios", async () => {
   const actual = await vi.importActual<typeof import("axios")>("axios");
@@ -10,16 +15,35 @@ vi.mock("axios", async () => {
     ...actual,
     default: {
       ...actual.default,
-      create: () => ({ get: getMock, post: postMock }),
+      create: () => ({
+        get: getMock,
+        post: postMock,
+        interceptors: {
+          request: {
+            use: vi.fn(
+              (onFulfilled: typeof requestInterceptor) =>
+                (requestInterceptor = onFulfilled),
+            ),
+          },
+        },
+      }),
     },
   };
 });
 
-const { projectPortalClient, classifyConfirmAlertError } =
+vi.stubEnv(
+  "PROJECT_PORTAL_OUTBOUND_JWT_SECRET",
+  "test-project-portal-outbound-secret",
+);
+
+const { projectPortalClient, classifyConfirmAlertError, ProjectNotFoundError } =
   await import("./project-portal.client.js");
 const { env } = await import("../config/env.js");
+const { verifyServiceToken } = await import("../shared/auth/service-token.js");
 const { logger } = await import("../shared/logging/logger.js");
 const {
+  mockProject,
+  mockProjectResponseBody,
   mockMethodologiesResponseBody,
   mockMethodologies,
   mockConfirmAlertPayload,
@@ -44,6 +68,135 @@ function axiosError({
   }
   return err;
 }
+
+describe("projectPortalClient.getProject", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  beforeEach(() => {
+    getMock.mockReset();
+  });
+
+  it("returns the validated project and encodes the project ID in the request path", async () => {
+    getMock.mockResolvedValue({ data: mockProjectResponseBody });
+
+    const result = await projectPortalClient.getProject("proj/id?x");
+
+    expect(result).toEqual(mockProject);
+    expect(getMock).toHaveBeenCalledWith("/api/v1/projects/proj%2Fid%3Fx");
+  });
+
+  it("throws ProjectNotFoundError for a 404 without retrying", async () => {
+    getMock.mockRejectedValue(axiosError({ status: 404 }));
+
+    const error = await projectPortalClient
+      .getProject("missing-project")
+      .catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(ProjectNotFoundError);
+    expect(error).toMatchObject({ projectId: "missing-project" });
+    expect(getMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("logs and throws when the response does not match the project schema", async () => {
+    const errorSpy = vi.spyOn(logger, "error");
+    getMock.mockResolvedValue({
+      status: 200,
+      data: { id: "proj-fixture-1", name: "Incomplete" },
+    });
+
+    await expect(
+      projectPortalClient.getProject("proj-fixture-1"),
+    ).rejects.toThrow();
+
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        operation: "getProject",
+        event: "schema_validation_failed",
+        status: 200,
+        responseShape: {
+          type: "object",
+          keys: ["id", "name"],
+        },
+      }),
+      expect.any(String),
+    );
+  });
+
+  it("retries a 5xx response and succeeds", async () => {
+    getMock
+      .mockRejectedValueOnce(axiosError({ status: 503 }))
+      .mockResolvedValueOnce({ data: mockProjectResponseBody });
+
+    const result = await projectPortalClient.getProject("proj-fixture-1");
+
+    expect(result).toEqual(mockProject);
+    expect(getMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("returns the fixture without making an HTTP request in mock mode", async () => {
+    const previousSecret = env.projectPortalOutboundJwtSecret;
+    env.mockProjectPortal = true;
+    env.projectPortalOutboundJwtSecret = "";
+    try {
+      const result = await projectPortalClient.getProject("proj-custom-99");
+
+      expect(result).toEqual(mockProject);
+      expect(getMock).not.toHaveBeenCalled();
+    } finally {
+      env.mockProjectPortal = false;
+      env.projectPortalOutboundJwtSecret = previousSecret;
+    }
+  });
+});
+
+describe("project-portal request authentication", () => {
+  afterEach(() => {
+    env.projectPortalOutboundJwtSecret = "test-project-portal-outbound-secret";
+    env.mockProjectPortal = false;
+  });
+
+  it("adds a verifiable agent-service bearer token to requests", () => {
+    const secret = "project-portal-outbound-test-secret";
+    env.projectPortalOutboundJwtSecret = secret;
+    env.mockProjectPortal = false;
+
+    const config = requestInterceptor!({
+      headers: new AxiosHeaders(),
+    } as InternalAxiosRequestConfig);
+    const authorization = String(config.headers.get("Authorization"));
+
+    expect(authorization).toMatch(/^Bearer /);
+    expect(
+      verifyServiceToken(authorization.slice("Bearer ".length), {
+        "agent-service": secret,
+      }),
+    ).toEqual({ service: "agent-service" });
+  });
+
+  it("fails clearly when the outbound secret is missing outside mock mode", () => {
+    env.projectPortalOutboundJwtSecret = "";
+    env.mockProjectPortal = false;
+
+    expect(() =>
+      requestInterceptor!({
+        headers: new AxiosHeaders(),
+      } as InternalAxiosRequestConfig),
+    ).toThrow("Missing required env var: PROJECT_PORTAL_OUTBOUND_JWT_SECRET");
+  });
+
+  it("skips authentication in mock mode", () => {
+    env.projectPortalOutboundJwtSecret = "";
+    env.mockProjectPortal = true;
+    const config = {
+      headers: new AxiosHeaders(),
+    } as InternalAxiosRequestConfig;
+
+    expect(requestInterceptor!(config)).toBe(config);
+    expect(config.headers.get("Authorization")).toBeUndefined();
+    env.mockProjectPortal = false;
+  });
+});
 
 describe("projectPortalClient.getMethodologies", () => {
   beforeEach(() => {
