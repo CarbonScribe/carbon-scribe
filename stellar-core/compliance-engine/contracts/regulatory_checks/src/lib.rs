@@ -334,28 +334,55 @@ impl RegulatoryCheck {
     // Jurisdiction Management
     // ========================================================================
 
-    /// Set jurisdiction for an address
+    /// Set or update the normalized jurisdiction for an address (admin-only).
+    ///
+    /// Reads the existing value first. If the normalized `jurisdiction` equals
+    /// the stored value, skips both the persistent write and event emission
+    /// (idempotent no-op, avoiding redundant rent/write cost and noise).
+    /// Otherwise persists the new value and emits `("jur_set", account)` with
+    /// `{ previous, new, caller, timestamp }` (#926).
     pub fn set_address_jurisdiction(
         env: Env,
         caller: Address,
         account: Address,
         jurisdiction: String,
     ) -> Result<(), ContractError> {
-        caller.require_auth();
-
-        let admin: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .ok_or(ContractError::NotInitialized)?;
-
-        if caller != admin {
-            return Err(ContractError::NotAuthorized);
-        }
+        Self::require_admin(&env, &caller)?;
 
         let jurisdiction = Self::normalize_jurisdiction(&env, &jurisdiction);
-        let key = DataKey::AddressJurisdiction(account);
+        let key = DataKey::AddressJurisdiction(account.clone());
+        let previous: Option<String> = env.storage().persistent().get(&key);
+
+        if previous.as_ref() == Some(&jurisdiction) {
+            return Ok(());
+        }
+
         env.storage().persistent().set(&key, &jurisdiction);
+        events::emit_jurisdiction_set_event(&env, account, previous, jurisdiction, caller);
+
+        Ok(())
+    }
+
+    /// Clear the jurisdiction assigned to an address (admin-only).
+    ///
+    /// Removes `DataKey::AddressJurisdiction(account)` and emits
+    /// `("jur_clr", account)` with `{ previous, caller, timestamp }`.
+    /// If the address has no jurisdiction stored, returns `Ok(())` without
+    /// modifying storage or emitting an event (idempotent no-op, #926).
+    pub fn clear_address_jurisdiction(
+        env: Env,
+        caller: Address,
+        account: Address,
+    ) -> Result<(), ContractError> {
+        Self::require_admin(&env, &caller)?;
+
+        let key = DataKey::AddressJurisdiction(account.clone());
+        let Some(previous): Option<String> = env.storage().persistent().get(&key) else {
+            return Ok(());
+        };
+
+        env.storage().persistent().remove(&key);
+        events::emit_jurisdiction_cleared_event(&env, account, previous, caller);
 
         Ok(())
     }
@@ -364,6 +391,22 @@ impl RegulatoryCheck {
     pub fn get_address_jurisdiction(env: Env, account: Address) -> Option<String> {
         let key = DataKey::AddressJurisdiction(account);
         env.storage().persistent().get(&key)
+    }
+
+    fn require_admin(env: &Env, caller: &Address) -> Result<(), ContractError> {
+        caller.require_auth();
+
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(ContractError::NotInitialized)?;
+
+        if *caller != admin {
+            return Err(ContractError::NotAuthorized);
+        }
+
+        Ok(())
     }
 
     // ========================================================================

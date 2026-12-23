@@ -3,7 +3,7 @@
 use super::*;
 use soroban_sdk::{
     testutils::{Address as _, Events as _},
-    Address, BytesN, Env, Event as _, IntoVal, String, Vec,
+    Address, BytesN, Env, Event as _, IntoVal, String, TryFromVal, Vec,
 };
 
 fn make_rule(
@@ -1196,4 +1196,232 @@ fn test_create_pending_approval_emits_appr_new_event() {
     // The first topic is the `appr_new` symbol monitors subscribe to.
     let topic: soroban_sdk::Symbol = expected.topics(&env).get(0).unwrap().into_val(&env);
     assert_eq!(topic, soroban_sdk::Symbol::new(&env, "appr_new"));
+}
+
+// ============================================================================
+// Jurisdiction set / change / clear event tests (issue #926)
+// ============================================================================
+
+#[test]
+fn test_set_address_jurisdiction_emits_jur_set_for_initial_and_change() {
+    use soroban_sdk::symbol_short;
+    use soroban_sdk::testutils::Ledger;
+
+    let env = Env::default();
+    let contract_id = env.register(RegulatoryCheck, ());
+    let client = RegulatoryCheckClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let governance = Address::generate(&env);
+    let asset = Address::generate(&env);
+    let account = Address::generate(&env);
+    env.mock_all_auths();
+    client.initialize(&admin, &governance, &asset);
+
+    // Initial set: previous is None, value is normalized to "US".
+    env.ledger().set_timestamp(100);
+    client.set_address_jurisdiction(&admin, &account, &String::from_str(&env, " us "));
+    let initial_events = env.events().all();
+    assert_eq!(
+        client.get_address_jurisdiction(&account),
+        Some(String::from_str(&env, "US"))
+    );
+
+    let initial_expected = events::JurisdictionSet {
+        account: account.clone(),
+        previous: None,
+        new: String::from_str(&env, "US"),
+        caller: admin.clone(),
+        timestamp: 100,
+    };
+    assert_eq!(
+        initial_events,
+        soroban_sdk::vec![
+            &env,
+            (
+                contract_id.clone(),
+                initial_expected.topics(&env),
+                initial_expected.data(&env)
+            )
+        ]
+    );
+    let (ev_contract, topics, data) = initial_events.get(0).unwrap();
+    assert_eq!(ev_contract, contract_id);
+    assert_eq!(topics.len(), 2);
+    assert_eq!(
+        soroban_sdk::Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap(),
+        symbol_short!("jur_set")
+    );
+    assert_eq!(
+        Address::try_from_val(&env, &topics.get(1).unwrap()).unwrap(),
+        account
+    );
+    let data_map: soroban_sdk::Map<soroban_sdk::Symbol, soroban_sdk::Val> = data.into_val(&env);
+    assert_eq!(
+        Option::<String>::try_from_val(&env, &data_map.get(symbol_short!("previous")).unwrap())
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        String::try_from_val(&env, &data_map.get(symbol_short!("new")).unwrap()).unwrap(),
+        String::from_str(&env, "US")
+    );
+    assert_eq!(
+        Address::try_from_val(&env, &data_map.get(symbol_short!("caller")).unwrap()).unwrap(),
+        admin
+    );
+    assert_eq!(
+        u64::try_from_val(&env, &data_map.get(symbol_short!("timestamp")).unwrap()).unwrap(),
+        100
+    );
+
+    // Change: previous is Some("US"), new is normalized "DE".
+    env.ledger().set_timestamp(200);
+    client.set_address_jurisdiction(&admin, &account, &String::from_str(&env, "de"));
+    let changed_events = env.events().all();
+    assert_eq!(
+        client.get_address_jurisdiction(&account),
+        Some(String::from_str(&env, "DE"))
+    );
+
+    let changed_expected = events::JurisdictionSet {
+        account: account.clone(),
+        previous: Some(String::from_str(&env, "US")),
+        new: String::from_str(&env, "DE"),
+        caller: admin.clone(),
+        timestamp: 200,
+    };
+    assert_eq!(
+        changed_events,
+        soroban_sdk::vec![
+            &env,
+            (
+                contract_id,
+                changed_expected.topics(&env),
+                changed_expected.data(&env)
+            )
+        ]
+    );
+}
+
+#[test]
+fn test_set_address_jurisdiction_unchanged_skips_write_and_event() {
+    let env = Env::default();
+    let (client, admin, _governance) = setup(&env);
+    let account = Address::generate(&env);
+
+    client.set_address_jurisdiction(&admin, &account, &String::from_str(&env, "US"));
+    assert_eq!(env.events().all().len(), 1);
+
+    // Same value after normalization (" us " -> "US") emits no event.
+    client.set_address_jurisdiction(&admin, &account, &String::from_str(&env, " us "));
+    assert_eq!(env.events().all().len(), 0);
+    assert_eq!(
+        client.get_address_jurisdiction(&account),
+        Some(String::from_str(&env, "US"))
+    );
+}
+
+#[test]
+fn test_clear_address_jurisdiction_removes_entry_and_emits_jur_clr() {
+    use soroban_sdk::symbol_short;
+    use soroban_sdk::testutils::Ledger;
+
+    let env = Env::default();
+    let contract_id = env.register(RegulatoryCheck, ());
+    let client = RegulatoryCheckClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let governance = Address::generate(&env);
+    let asset = Address::generate(&env);
+    let account = Address::generate(&env);
+    env.mock_all_auths();
+    client.initialize(&admin, &governance, &asset);
+
+    client.set_address_jurisdiction(&admin, &account, &String::from_str(&env, "EU"));
+
+    env.ledger().set_timestamp(300);
+    client.clear_address_jurisdiction(&admin, &account);
+    let events = env.events().all();
+    assert_eq!(client.get_address_jurisdiction(&account), None);
+
+    let expected = events::JurisdictionCleared {
+        account: account.clone(),
+        previous: String::from_str(&env, "EU"),
+        caller: admin.clone(),
+        timestamp: 300,
+    };
+    assert_eq!(
+        events,
+        soroban_sdk::vec![
+            &env,
+            (contract_id, expected.topics(&env), expected.data(&env))
+        ]
+    );
+    let (_, topics, data) = events.get(0).unwrap();
+    assert_eq!(topics.len(), 2);
+    assert_eq!(
+        soroban_sdk::Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap(),
+        symbol_short!("jur_clr")
+    );
+    assert_eq!(
+        Address::try_from_val(&env, &topics.get(1).unwrap()).unwrap(),
+        account
+    );
+    let data_map: soroban_sdk::Map<soroban_sdk::Symbol, soroban_sdk::Val> = data.into_val(&env);
+    assert_eq!(
+        String::try_from_val(&env, &data_map.get(symbol_short!("previous")).unwrap()).unwrap(),
+        String::from_str(&env, "EU")
+    );
+    assert_eq!(
+        Address::try_from_val(&env, &data_map.get(symbol_short!("caller")).unwrap()).unwrap(),
+        admin
+    );
+    assert_eq!(
+        u64::try_from_val(&env, &data_map.get(symbol_short!("timestamp")).unwrap()).unwrap(),
+        300
+    );
+
+    // Clearing an already-unset address is an idempotent no-op.
+    client.clear_address_jurisdiction(&admin, &account);
+    assert_eq!(env.events().all().len(), 0);
+}
+
+#[test]
+fn test_jurisdiction_set_and_clear_reject_unauthorized_and_pre_init() {
+    let env = Env::default();
+    let contract_id = env.register(RegulatoryCheck, ());
+    let client = RegulatoryCheckClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let governance = Address::generate(&env);
+    let asset = Address::generate(&env);
+    let non_admin = Address::generate(&env);
+    let account = Address::generate(&env);
+    env.mock_all_auths();
+
+    // Before initialization: clear returns NotInitialized.
+    assert_eq!(
+        client.try_clear_address_jurisdiction(&admin, &account),
+        Err(Ok(ContractError::NotInitialized))
+    );
+
+    client.initialize(&admin, &governance, &asset);
+
+    // Non-admin cannot set jurisdiction.
+    assert_eq!(
+        client.try_set_address_jurisdiction(&non_admin, &account, &String::from_str(&env, "US")),
+        Err(Ok(ContractError::NotAuthorized))
+    );
+    assert_eq!(env.events().all().len(), 0);
+    assert_eq!(client.get_address_jurisdiction(&account), None);
+
+    // Admin sets jurisdiction, then non-admin cannot clear it.
+    client.set_address_jurisdiction(&admin, &account, &String::from_str(&env, "US"));
+    assert_eq!(
+        client.try_clear_address_jurisdiction(&non_admin, &account),
+        Err(Ok(ContractError::NotAuthorized))
+    );
+    assert_eq!(env.events().all().len(), 0);
+    assert_eq!(
+        client.get_address_jurisdiction(&account),
+        Some(String::from_str(&env, "US"))
+    );
 }
