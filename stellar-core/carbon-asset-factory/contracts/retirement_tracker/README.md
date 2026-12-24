@@ -107,10 +107,24 @@ get_event_nonce(env)
 ### Admin Controls
 
 ```rust
-update_carbon_asset_contract(env, caller, new_contract)
+propose_carbon_asset_contract(env, caller, new_contract)
+execute_carbon_asset_update(env, caller)
+cancel_carbon_asset_update(env, caller)
+propose_time_lock_delay_update(env, caller, new_delay)
+execute_time_lock_delay_update(env, caller)
+cancel_time_lock_delay_update(env, caller)
+get_time_lock_delay(env)
+get_pending_carbon_update(env)
+get_pending_delay_update(env)
 get_admin(env)
 get_carbon_asset_contract(env)
 ```
+
+CarbonAsset contract replacements are proposed by the admin and only take
+effect after the active timelock delay has elapsed (48 hours by default).
+Pending replacements can be cancelled by the admin. Timelock changes use the
+same propose/execute/cancel flow, with each delay proposal itself subject to
+the current delay and a minimum delay of 48 hours.
 
 ## Retirement Record Model
 

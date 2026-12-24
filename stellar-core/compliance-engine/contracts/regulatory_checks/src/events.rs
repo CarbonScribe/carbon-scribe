@@ -220,3 +220,64 @@ pub fn emit_approval_created_event(
     }
     .publish(env);
 }
+
+/// Event emitted when an address's jurisdiction is set or changed (#926).
+///
+/// Published under topics `("jur_set", account)` with map payload
+/// `{ previous, new, caller, timestamp }` (default `data_format = "map"`).
+#[contractevent(topics = ["jur_set"])]
+pub struct JurisdictionSet {
+    #[topic]
+    pub account: Address,
+    pub previous: Option<String>,
+    pub new: String,
+    pub caller: Address,
+    pub timestamp: u64,
+}
+
+/// Event emitted when an address's jurisdiction is cleared (#926).
+///
+/// Published under topics `("jur_clr", account)` with map payload
+/// `{ previous, caller, timestamp }` (default `data_format = "map"`).
+#[contractevent(topics = ["jur_clr"])]
+pub struct JurisdictionCleared {
+    #[topic]
+    pub account: Address,
+    pub previous: String,
+    pub caller: Address,
+    pub timestamp: u64,
+}
+
+/// Emit a JurisdictionSet (`jur_set`) event.
+pub fn emit_jurisdiction_set_event(
+    env: &Env,
+    account: Address,
+    previous: Option<String>,
+    new: String,
+    caller: Address,
+) {
+    JurisdictionSet {
+        account,
+        previous,
+        new,
+        caller,
+        timestamp: env.ledger().timestamp(),
+    }
+    .publish(env);
+}
+
+/// Emit a JurisdictionCleared (`jur_clr`) event.
+pub fn emit_jurisdiction_cleared_event(
+    env: &Env,
+    account: Address,
+    previous: String,
+    caller: Address,
+) {
+    JurisdictionCleared {
+        account,
+        previous,
+        caller,
+        timestamp: env.ledger().timestamp(),
+    }
+    .publish(env);
+}

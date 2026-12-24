@@ -1,0 +1,11 @@
+# Keep at least one pod serving during voluntary disruptions (node drains,
+# cluster upgrades).
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: agent-service
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: agent-service

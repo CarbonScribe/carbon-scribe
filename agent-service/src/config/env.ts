@@ -54,6 +54,29 @@ export const env = {
   anthropicMaxRetries: positiveInteger("ANTHROPIC_MAX_RETRIES", 2),
   anthropicTimeoutMs: positiveInteger("ANTHROPIC_TIMEOUT_MS", 60000),
 
+  // Circuit breaker around Anthropic API calls (#934) — see
+  // llm/circuit-breaker.ts. Opens after FAILURE_THRESHOLD failures (5xx,
+  // 529, 429, connection errors, timeouts) within WINDOW_MS, rejects agent
+  // runs with 503 for OPEN_DURATION_MS, then lets HALF_OPEN_PROBES requests
+  // through; that many successes close it again.
+  llmCircuitBreakerEnabled: boolean("LLM_CIRCUIT_BREAKER_ENABLED", true),
+  llmCircuitBreakerFailureThreshold: positiveInteger(
+    "LLM_CIRCUIT_BREAKER_FAILURE_THRESHOLD",
+    5,
+  ),
+  llmCircuitBreakerWindowMs: positiveInteger(
+    "LLM_CIRCUIT_BREAKER_WINDOW_MS",
+    60000,
+  ),
+  llmCircuitBreakerOpenDurationMs: positiveInteger(
+    "LLM_CIRCUIT_BREAKER_OPEN_DURATION_MS",
+    30000,
+  ),
+  llmCircuitBreakerHalfOpenProbes: positiveInteger(
+    "LLM_CIRCUIT_BREAKER_HALF_OPEN_PROBES",
+    1,
+  ),
+
   agentServiceJwtSecret: process.env.AGENT_SERVICE_JWT_SECRET ?? "",
   projectPortalOutboundJwtSecret:
     process.env.PROJECT_PORTAL_OUTBOUND_JWT_SECRET ?? "",
@@ -91,9 +114,11 @@ export const env = {
     "http://localhost:8080",
   ),
   mockProjectPortal:
+    boolean("AGENT_SERVICE_MOCK_UPSTREAMS") ||
     boolean("AGENT_SERVICE_MOCK_PROJECT_PORTAL") ||
     boolean("MOCK_PROJECT_PORTAL"),
   mockCorporatePlatform:
+    boolean("AGENT_SERVICE_MOCK_UPSTREAMS") ||
     boolean("AGENT_SERVICE_MOCK_CORPORATE_PLATFORM") ||
     boolean("MOCK_CORPORATE_PLATFORM"),
 

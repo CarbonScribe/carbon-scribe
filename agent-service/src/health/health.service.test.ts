@@ -23,16 +23,54 @@ vi.mock("../clients/project-portal.client.js", () => ({
 }));
 
 const { getReadiness } = await import("./health.service.js");
+const { env } = await import("../config/env.js");
+const { anthropicCircuitBreaker } = await import("../llm/circuit-breaker.js");
 
 describe("getReadiness", () => {
   beforeEach(() => {
     modelsRetrieveMock.mockReset();
     corporatePlatformGetMock.mockReset();
     projectPortalGetMock.mockReset();
+    anthropicCircuitBreaker.reset();
   });
 
   afterEach(() => {
     vi.useRealTimers();
+    anthropicCircuitBreaker.reset();
+  });
+
+  // #934
+  it("reports the Anthropic circuit breaker state", async () => {
+    modelsRetrieveMock.mockResolvedValue({ id: "claude-opus-5" });
+    corporatePlatformGetMock.mockResolvedValue({ status: 200 });
+    projectPortalGetMock.mockResolvedValue({ status: 200 });
+
+    const result = await getReadiness();
+
+    expect(result.circuitBreaker).toMatchObject({
+      state: "closed",
+      failuresInWindow: 0,
+    });
+  });
+
+  it("reports Anthropic unhealthy without calling it while the breaker is open", async () => {
+    corporatePlatformGetMock.mockResolvedValue({ status: 200 });
+    projectPortalGetMock.mockResolvedValue({ status: 200 });
+    const threshold = anthropicCircuitBreaker.snapshot().failureThreshold;
+    for (let i = 0; i < threshold; i++) {
+      anthropicCircuitBreaker.acquire().failure();
+    }
+
+    const result = await getReadiness();
+
+    expect(modelsRetrieveMock).not.toHaveBeenCalled();
+    expect(result.status).toBe("unhealthy");
+    expect(result.checks.anthropic).toEqual({
+      status: "unhealthy",
+      error: "Anthropic API circuit breaker is open",
+    });
+    expect(result.circuitBreaker.state).toBe("open");
+    expect(result.circuitBreaker.retryAfterSeconds).toBeGreaterThanOrEqual(1);
   });
 
   it("returns healthy with per-check latency when every dependency is reachable", async () => {
@@ -48,6 +86,33 @@ describe("getReadiness", () => {
     expect(result.checks.corporatePlatform.status).toBe("healthy");
     expect(result.checks.projectPortal.status).toBe("healthy");
     expect(typeof result.uptimeSeconds).toBe("number");
+  });
+
+  it("skips upstream readiness probes in fixture mode", async () => {
+    const previousCorporatePlatformMock = env.mockCorporatePlatform;
+    const previousProjectPortalMock = env.mockProjectPortal;
+    env.mockCorporatePlatform = true;
+    env.mockProjectPortal = true;
+    modelsRetrieveMock.mockResolvedValue({ id: "claude-opus-5" });
+
+    try {
+      const result = await getReadiness();
+
+      expect(result.status).toBe("healthy");
+      expect(result.checks.corporatePlatform).toEqual({
+        status: "healthy",
+        latencyMs: 0,
+      });
+      expect(result.checks.projectPortal).toEqual({
+        status: "healthy",
+        latencyMs: 0,
+      });
+      expect(corporatePlatformGetMock).not.toHaveBeenCalled();
+      expect(projectPortalGetMock).not.toHaveBeenCalled();
+    } finally {
+      env.mockCorporatePlatform = previousCorporatePlatformMock;
+      env.mockProjectPortal = previousProjectPortalMock;
+    }
   });
 
   it("returns unhealthy with per-dependency detail when the Anthropic API is down", async () => {

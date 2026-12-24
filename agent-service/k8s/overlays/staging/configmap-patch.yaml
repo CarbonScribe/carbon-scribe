@@ -1,0 +1,8 @@
+# Staging-only configuration on top of k8s/base/configmap.yaml.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agent-service-config
+data:
+  LOG_LEVEL: "debug"
+  AGENT_RATE_LIMIT_PER_MINUTE: "30"

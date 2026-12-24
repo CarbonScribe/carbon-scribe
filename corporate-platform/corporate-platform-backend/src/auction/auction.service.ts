@@ -45,10 +45,12 @@ export class AuctionService {
   }
 
   async getAuctions() {
-    return this.prisma.auction.findMany({
+    const now = new Date();
+    const auctions = await this.prisma.auction.findMany({
       include: { credit: true },
       orderBy: { createdAt: 'desc' },
     });
+    return auctions.map((auction) => this.withEffectiveStatus(auction, now));
   }
 
   async getAuctionById(id: string) {
@@ -64,10 +66,11 @@ export class AuctionService {
       throw new NotFoundException(`Auction ${id} not found`);
     }
 
+    const effectiveAuction = this.withEffectiveStatus(auction, new Date());
     // update current price for response dynamically without hitting DB to save writes
     const currentPrice =
-      this.dutchAuctionService.calculateCurrentPrice(auction);
-    return { ...auction, currentPrice };
+      this.dutchAuctionService.calculateCurrentPrice(effectiveAuction);
+    return { ...effectiveAuction, currentPrice };
   }
 
   async startAuction(id: string) {
@@ -114,5 +117,15 @@ export class AuctionService {
 
   async settleAuction(auctionId: string, companyId: string) {
     return this.settlementService.settleAuction(auctionId, companyId);
+  }
+
+  private withEffectiveStatus<T extends { status: string; endTime: Date }>(
+    auction: T,
+    now: Date,
+  ): T {
+    if (auction.status === 'active' && auction.endTime <= now) {
+      return { ...auction, status: 'ended' };
+    }
+    return auction;
   }
 }

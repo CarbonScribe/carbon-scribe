@@ -1,4 +1,4 @@
-import { newDb } from "pg-mem";
+import { newAgentServiceDb } from "../../test-utils/pg-mem.js";
 import { beforeEach, describe, expect, it } from "vitest";
 import { migrateAuditLogSchema } from "../audit/audit-log.migrate.js";
 import type { Queryable } from "../audit/audit-log.service.js";
@@ -9,7 +9,7 @@ import {
 } from "./approval.service.js";
 
 function createTestService(): { service: ApprovalService; pool: Queryable } {
-  const db = newDb();
+  const db = newAgentServiceDb();
   const { Pool } = db.adapters.createPg();
   const pool = new Pool() as unknown as Queryable;
   return { service: new ApprovalService(pool), pool };

@@ -180,6 +180,8 @@ API_PREFIX=api/v1
 
 DATABASE_URL=postgresql://username:password@localhost:5432/db
 
+MAX_BATCH_TRANSFERS=100
+
 REDIS_HOST=127.0.0.1
 REDIS_PORT=6379
 
