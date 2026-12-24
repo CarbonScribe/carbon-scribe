@@ -2,6 +2,10 @@ import { env } from "../config/env.js";
 import { anthropic, DEFAULT_MODEL } from "../llm/client.js";
 import { corporatePlatformClient } from "../clients/corporate-platform.client.js";
 import { projectPortalClient } from "../clients/project-portal.client.js";
+import {
+  anthropicCircuitBreaker,
+  type CircuitBreakerSnapshot,
+} from "../llm/circuit-breaker.js";
 
 // Readiness probe (issue #580), following the same shape as
 // corporate-platform-backend's HealthService (see implementation.md):
@@ -25,6 +29,8 @@ export interface ReadinessResponse {
     corporatePlatform: HealthCheckDetail;
     projectPortal: HealthCheckDetail;
   };
+  /** Anthropic circuit breaker state (#934). */
+  circuitBreaker: CircuitBreakerSnapshot;
 }
 
 const startTime = Date.now();
@@ -66,6 +72,15 @@ async function runCheck(
 /** Verifies the configured Claude model is reachable via the Models API — a
  * metadata lookup, not a completion, so this costs no output tokens. */
 function checkAnthropic(): Promise<HealthCheckDetail> {
+  // While the breaker is open, report that instead of sending a request it
+  // would reject anyway. Once it is half-open this check goes through the
+  // client (and the breaker) like any other call, so it can act as a probe.
+  if (anthropicCircuitBreaker.getState() === "open") {
+    return Promise.resolve({
+      status: "unhealthy",
+      error: "Anthropic API circuit breaker is open",
+    });
+  }
   return runCheck(
     () => anthropic.models.retrieve(DEFAULT_MODEL),
     "Anthropic API check timed out",
@@ -118,5 +133,6 @@ export async function getReadiness(): Promise<ReadinessResponse> {
       corporatePlatform: corporatePlatformResult,
       projectPortal: projectPortalResult,
     },
+    circuitBreaker: anthropicCircuitBreaker.snapshot(),
   };
 }

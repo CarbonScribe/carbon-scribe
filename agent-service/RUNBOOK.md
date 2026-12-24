@@ -49,6 +49,16 @@ All four agent routes (`/agents/discovery/run`, `/agents/pdd-draft/run`, `/agent
   - `rate_limit_error` (if rate-limited)
   - `overloaded_error` (if Anthropic is degraded)
 
+#### Circuit breaker (#934)
+
+Repeated Anthropic failures open a circuit breaker (`src/llm/circuit-breaker.ts`). It counts 5xx/529, 429, connection errors and timeouts, but not 4xx validation errors. While it is open:
+
+- Agent routes return `503` at once with a `Retry-After` header and body `{ "error": "llm_unavailable", ... }`, without calling Anthropic. Callers should back off for `Retry-After` seconds and not treat this as a slow run.
+- `GET /health/readiness` reports `circuitBreaker.state: "open"` and `checks.anthropic.error: "Anthropic API circuit breaker is open"`.
+- Logs show `LLM circuit breaker opened` (warn), then `LLM circuit breaker half-open` and `LLM circuit breaker closed` (info) as it recovers.
+
+After `LLM_CIRCUIT_BREAKER_OPEN_DURATION_MS` the breaker goes half-open and lets `LLM_CIRCUIT_BREAKER_HALF_OPEN_PROBES` requests through. That many successes close it; one failure reopens it. Recovery is automatic. Tune it with the `LLM_CIRCUIT_BREAKER_*` variables (see `.env.example`), or set `LLM_CIRCUIT_BREAKER_ENABLED=false` to turn it off.
+
 ### Diagnosis Steps
 
 1. **Check readiness probe**:

@@ -1,6 +1,8 @@
 import { Injectable } from '@nestjs/common';
 import { CartCrudService } from './services/cart-crud.service';
-import { CheckoutService } from './services/checkout.service';
+import { CheckoutService, DirectOrderInput } from './services/checkout.service';
+import { PaymentService } from './services/payment.service';
+import { AuditService } from './services/audit.service';
 import { OrderService } from './services/order.service';
 import { AddToCartDto } from './dto/add-to-cart.dto';
 import { UpdateCartDto } from './dto/update-cart.dto';
@@ -13,6 +15,8 @@ export class CartService {
     private cartCrudService: CartCrudService,
     private checkoutService: CheckoutService,
     private orderService: OrderService,
+    private paymentService: PaymentService,
+    private auditService: AuditService,
   ) {}
 
   // Cart CRUD operations
@@ -43,6 +47,28 @@ export class CartService {
 
   confirmPurchase(orderId: string, companyId: string) {
     return this.checkoutService.confirmPurchase(orderId, companyId);
+  }
+
+  createDirectOrder(tx: unknown, input: DirectOrderInput) {
+    return this.checkoutService.createDirectOrder(tx, input);
+  }
+
+  /**
+   * A real gateway must use orderId as its idempotency key: that is what stops
+   * a second charge if the process dies between charging and recording it.
+   */
+  chargeOrder(orderId: string, method: string, amount: number) {
+    return this.paymentService.processPayment(orderId, method, amount);
+  }
+
+  logOrderCreated(orderId: string, userId: string) {
+    return this.auditService.logOrderEvent(
+      orderId,
+      'created',
+      null,
+      'processing',
+      userId,
+    );
   }
 
   // Order operations

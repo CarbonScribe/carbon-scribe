@@ -1,0 +1,143 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent-service
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: agent-service
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: agent-service
+    spec:
+      # agent-service never talks to the Kubernetes API.
+      automountServiceAccountToken: false
+      # Shutdown timing, kept in step with src/shutdown.ts:
+      #   preStop sleep (10s)  - lets endpoint removal reach kube-proxy and
+      #                          ingress before the process stops accepting
+      #                          connections
+      # + SHUTDOWN_TIMEOUT_MS  - (15s, configmap.yaml) drain window after
+      #                          SIGTERM before the service force-exits
+      # + 5s buffer            - closing the audit DB pool and exiting
+      # = 30s. The grace period includes the preStop hook, so if you raise
+      # SHUTDOWN_TIMEOUT_MS, raise this by the same amount.
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: agent-service
+          # Overlays set the registry and tag (see k8s/README.md).
+          image: carbon-scribe-agent-service:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 4500
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: agent-service-config
+          # Secrets come from a Kubernetes Secret (see secret.example.yaml),
+          # never from the image or the ConfigMap. Each key is required, so
+          # a missing one stops the pod from starting instead of booting
+          # with an empty credential.
+          env:
+            - name: ANTHROPIC_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: agent-service-secrets
+                  key: ANTHROPIC_API_KEY
+            - name: AGENT_AUDIT_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: agent-service-secrets
+                  key: AGENT_AUDIT_DATABASE_URL
+            - name: CORPORATE_PLATFORM_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: agent-service-secrets
+                  key: CORPORATE_PLATFORM_JWT_SECRET
+            - name: PROJECT_PORTAL_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: agent-service-secrets
+                  key: PROJECT_PORTAL_JWT_SECRET
+            - name: AGENT_SERVICE_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: agent-service-secrets
+                  key: AGENT_SERVICE_JWT_SECRET
+            - name: PROJECT_PORTAL_OUTBOUND_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: agent-service-secrets
+                  key: PROJECT_PORTAL_OUTBOUND_JWT_SECRET
+          # Startup runs the audit-log migration before listening, so give
+          # it up to 2 minutes before liveness takes over.
+          startupProbe:
+            httpGet:
+              path: /health/liveness
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 24
+          # Process-only check; never touches Anthropic or upstreams.
+          livenessProbe:
+            httpGet:
+              path: /health/liveness
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          # Checks Anthropic, corporate-platform and project-portal in
+          # parallel, each capped at 3s (DEPENDENCY_CHECK_TIMEOUT_MS in
+          # src/health/health.service.ts). timeoutSeconds must stay above
+          # that cap, or a slow-but-answering dependency reads as a timeout.
+          readinessProbe:
+            httpGet:
+              path: /health/readiness
+              port: http
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 3
+            successThreshold: 1
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sleep", "10"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            # The root filesystem is read-only; Node and libraries that need
+            # scratch space get an in-memory /tmp.
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi

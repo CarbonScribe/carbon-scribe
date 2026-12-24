@@ -1,5 +1,5 @@
 import type { Server } from "http";
-import { newDb } from "pg-mem";
+import { newAgentServiceDb } from "../src/test-utils/pg-mem.js";
 import { createApp } from "../src/app.js";
 import { env } from "../src/config/env.js";
 import { setAnthropicClient } from "../src/llm/client.js";
@@ -31,7 +31,7 @@ export async function startLoadTestServer(
   const jwtSecret = options.jwtSecret ?? DEFAULT_LOADTEST_JWT_SECRET;
 
   // Set up in-memory Postgres database
-  const db = newDb();
+  const db = newAgentServiceDb();
   const { Pool } = db.adapters.createPg();
   const pool = new Pool() as unknown as Queryable;
   await migrateAuditLogSchema(pool);

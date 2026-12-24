@@ -1,6 +1,7 @@
 import {
   ForbiddenException,
   Injectable,
+  Logger,
   UnauthorizedException,
 } from '@nestjs/common';
 import { Request } from 'express';
@@ -9,6 +10,14 @@ import { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 import { ApiKeyAuthContext } from '../api-key/interfaces/api-key.interface';
 import { TenantContext } from './interfaces/tenant-context.interface';
 import { ConfigService } from '../config/config.service';
+import { PrismaService } from '../shared/database/prisma.service';
+import { SecurityEvents } from '../security/constants/security-events.constants';
+import { recordSecurityEvent } from '../security/security-event.recorder';
+import {
+  firstHeaderValue,
+  matchBypassTokenIndex,
+  parseBypassTokenList,
+} from '../security/utils/secure-token.util';
 
 type TenantResolution = {
   tenant: TenantContext | null;
@@ -18,6 +27,8 @@ type TenantResolution = {
 
 @Injectable()
 export class TenantService {
+  private readonly logger = new Logger(TenantService.name);
+
   private readonly publicRoutePatterns: RegExp[] = [
     /^\/$/,
     /^\/api\/v1\/auth\/register$/,
@@ -31,7 +42,10 @@ export class TenantService {
     /^\/api\/v1\/webhooks\/transactions\/[^/]+\/status$/,
   ];
 
-  constructor(private readonly configService: ConfigService) {}
+  constructor(
+    private readonly configService: ConfigService,
+    private readonly prisma: PrismaService,
+  ) {}
 
   resolveTenantFromRequest(request: Request): TenantResolution {
     // Use originalUrl to get the full path — request.path is relative to the
@@ -46,7 +60,9 @@ export class TenantService {
       };
     }
 
-    if (this.isSystemBypassRequest(request)) {
+    const bypassTokenIndex = this.matchSystemBypassToken(request);
+    if (bypassTokenIndex >= 0) {
+      this.auditBypassUsage(request, bypassTokenIndex);
       return {
         tenant: {
           companyId: '*',
@@ -282,20 +298,47 @@ export class TenantService {
     return decodeURIComponent(match[1]);
   }
 
-  private isSystemBypassRequest(request: Request): boolean {
-    const token = process.env.TENANT_SYSTEM_BYPASS_TOKEN;
-    if (!token) {
-      return false;
-    }
+  /**
+   * Returns the index of the matching token in TENANT_SYSTEM_BYPASS_TOKEN
+   * (a comma-separated list supporting rotation), or -1 when the request
+   * does not carry a valid bypass token. Comparison is constant-time.
+   */
+  private matchSystemBypassToken(request: Request): number {
+    const tokens = parseBypassTokenList(
+      process.env.TENANT_SYSTEM_BYPASS_TOKEN,
+    );
+    const provided = firstHeaderValue(
+      request.headers['x-tenant-bypass-token'],
+    );
+    return matchBypassTokenIndex(provided, tokens);
+  }
 
-    const provided = request.headers['x-tenant-bypass-token'];
-    if (typeof provided === 'string') {
-      return provided === token;
-    }
-    if (Array.isArray(provided) && provided.length > 0) {
-      return provided[0] === token;
-    }
-    return false;
+  /**
+   * Every system-bypass use is audited with the token identifier (list
+   * position, never the secret itself), route, and caller IP. The write
+   * is fire-and-forget: tenant resolution is synchronous and must not be
+   * blocked by the audit pipeline.
+   */
+  private auditBypassUsage(request: Request, tokenIndex: number): void {
+    void recordSecurityEvent(this.prisma, {
+      eventType: SecurityEvents.TenantBypassUsed,
+      userId: 'system:tenant-bypass',
+      ipAddress: request.ip ?? null,
+      userAgent: request.headers['user-agent'] as string,
+      resource: this.extractPathFromRequest(request),
+      method: request.method,
+      details: {
+        tokenId: `tenant-system-bypass#${tokenIndex}`,
+        tokenIndex,
+      },
+      status: 'success',
+    }).catch((error) => {
+      this.logger.warn(
+        `Failed to audit tenant bypass usage: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    });
   }
 
   private isJwt(token: string): boolean {

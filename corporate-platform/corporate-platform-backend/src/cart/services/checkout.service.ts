@@ -38,6 +38,15 @@ class ReservationExpiredError extends Error {
   }
 }
 
+export interface DirectOrderInput {
+  bidId: string;
+  companyId: string;
+  userId: string;
+  creditId: string;
+  quantity: number;
+  price: number;
+}
+
 @Injectable()
 export class CheckoutService {
   private readonly logger = new Logger(CheckoutService.name);
@@ -108,36 +117,18 @@ export class CheckoutService {
       const serviceFee = subtotal * SERVICE_FEE_RATE;
       const total = subtotal + serviceFee;
 
-      // Create the order
-      const newOrder = await tx.order.create({
-        data: {
-          orderNumber,
-          companyId,
-          userId,
-          cartId: cart.id,
-          subtotal,
-          serviceFee,
-          total,
-          status: 'pending',
-          paymentMethod: dto.paymentMethod || 'credit_card',
-          notes: dto.notes,
-        },
+      return this.writeOrder(tx, {
+        orderNumber,
+        companyId,
+        userId,
+        cartId: cart.id,
+        subtotal,
+        serviceFee,
+        total,
+        paymentMethod: dto.paymentMethod || 'credit_card',
+        notes: dto.notes,
+        items: cart.items,
       });
-
-      // Create order items (price snapshot)
-      for (const item of cart.items) {
-        await tx.orderItem.create({
-          data: {
-            orderId: newOrder.id,
-            creditId: item.creditId,
-            quantity: item.quantity,
-            price: item.price,
-            subtotal: item.price * item.quantity,
-          },
-        });
-      }
-
-      return newOrder;
     });
 
     // 5. Write audit event
@@ -154,6 +145,54 @@ export class CheckoutService {
       orderNumber: order.orderNumber,
       status: order.status,
     };
+  }
+
+  /**
+   * Create an order at an agreed price, without a shopping cart (auction wins).
+   * Runs in the caller's transaction. The status is 'processing' so that
+   * confirmPurchase, which only accepts 'pending', can never charge it again.
+   */
+  async createDirectOrder(tx: any, input: DirectOrderInput) {
+    const subtotal = input.price * input.quantity;
+    const serviceFee = subtotal * SERVICE_FEE_RATE;
+    return this.writeOrder(tx, {
+      orderNumber: `ORD-AUC-${input.bidId}`,
+      companyId: input.companyId,
+      userId: input.userId,
+      bidId: input.bidId,
+      subtotal,
+      serviceFee,
+      total: subtotal + serviceFee,
+      status: 'processing',
+      paymentMethod: 'credit_card',
+      items: [
+        {
+          creditId: input.creditId,
+          quantity: input.quantity,
+          price: input.price,
+        },
+      ],
+    });
+  }
+
+  private async writeOrder(tx: any, input: any) {
+    const { items, status = 'pending', ...data } = input;
+    const order = await tx.order.create({ data: { ...data, status } });
+
+    // Create order items (price snapshot)
+    for (const item of items) {
+      await tx.orderItem.create({
+        data: {
+          orderId: order.id,
+          creditId: item.creditId,
+          quantity: item.quantity,
+          price: item.price,
+          subtotal: item.price * item.quantity,
+        },
+      });
+    }
+
+    return order;
   }
 
   async confirmPurchase(

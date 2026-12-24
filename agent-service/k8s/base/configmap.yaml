@@ -1,0 +1,51 @@
+# Non-secret runtime configuration. Secrets (API keys, DB URL, JWT secrets)
+# live in the agent-service-secrets Secret: see secret.example.yaml.
+# Defaults match src/config/env.ts; overlays patch what differs.
+#
+# Pods don't restart when a ConfigMap changes. After editing, run:
+#   kubectl -n <namespace> rollout restart deployment/agent-service
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agent-service-config
+data:
+  NODE_ENV: "production"
+  PORT: "4500"
+  LOG_LEVEL: "info"
+  # Keep the V8 heap below the container memory limit (512Mi).
+  NODE_OPTIONS: "--max-old-space-size=384"
+
+  # Anthropic
+  AGENT_MODEL: "claude-opus-5"
+  ANTHROPIC_MAX_RETRIES: "2"
+  ANTHROPIC_TIMEOUT_MS: "60000"
+
+  # Upstream backends this service calls as tool providers (in-cluster DNS).
+  CORPORATE_PLATFORM_BASE_URL: "http://corporate-platform-backend:3000"
+  PROJECT_PORTAL_BASE_URL: "http://project-portal-backend:8080"
+  AGENT_SERVICE_MOCK_PROJECT_PORTAL: "false"
+  AGENT_SERVICE_MOCK_CORPORATE_PLATFORM: "false"
+
+  # Upstream services allowed to manage human approvals (comma-separated).
+  APPROVAL_REVIEWER_SERVICES: ""
+
+  # Approved-action outbox
+  APPROVAL_OUTBOX_POLL_INTERVAL_MS: "3000"
+  APPROVAL_OUTBOX_BATCH_SIZE: "20"
+  APPROVAL_OUTBOX_MAX_ATTEMPTS: "5"
+  APPROVAL_OUTBOX_LOCK_TIMEOUT_MS: "60000"
+  APPROVAL_OUTBOX_RETRY_BASE_MS: "1000"
+  APPROVAL_OUTBOX_RETRY_MAX_MS: "60000"
+
+  # Per-run budget and per-pod rate limit (the limit is held in memory, so
+  # the effective cluster-wide limit is this times the replica count).
+  AGENT_MAX_ITERATIONS: "8"
+  AGENT_MAX_TOKENS_PER_RUN: "200000"
+  AGENT_RATE_LIMIT_PER_MINUTE: "60"
+
+  # Deadlines. SHUTDOWN_TIMEOUT_MS is tied to the Deployment's
+  # terminationGracePeriodSeconds: change both together.
+  AGENT_REQUEST_TIMEOUT_MS: "120000"
+  UPSTREAM_HTTP_TIMEOUT_MS: "10000"
+  SHUTDOWN_TIMEOUT_MS: "15000"
+  MAX_REQUEST_BODY_BYTES: "1048576"

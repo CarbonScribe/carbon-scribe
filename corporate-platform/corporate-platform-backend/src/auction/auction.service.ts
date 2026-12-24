@@ -1,4 +1,9 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
 import { PrismaService } from '../shared/database/prisma.service';
 import { CreateAuctionDto } from './dto/create-auction.dto';
 import { PlaceBidDto } from './dto/place-bid.dto';
@@ -40,33 +45,47 @@ export class AuctionService {
   }
 
   async getAuctions() {
-    return this.prisma.auction.findMany({
+    const now = new Date();
+    const auctions = await this.prisma.auction.findMany({
       include: { credit: true },
       orderBy: { createdAt: 'desc' },
     });
+    return auctions.map((auction) => this.withEffectiveStatus(auction, now));
   }
 
   async getAuctionById(id: string) {
     const auction = await this.prisma.auction.findUnique({
       where: { id },
-      include: { credit: true, bids: true },
+      include: {
+        credit: true,
+        bids: { omit: { paymentId: true, settlementError: true } },
+      },
     });
 
     if (!auction) {
       throw new NotFoundException(`Auction ${id} not found`);
     }
 
+    const effectiveAuction = this.withEffectiveStatus(auction, new Date());
     // update current price for response dynamically without hitting DB to save writes
     const currentPrice =
-      this.dutchAuctionService.calculateCurrentPrice(auction);
-    return { ...auction, currentPrice };
+      this.dutchAuctionService.calculateCurrentPrice(effectiveAuction);
+    return { ...effectiveAuction, currentPrice };
   }
 
   async startAuction(id: string) {
-    return this.prisma.auction.update({
-      where: { id },
-      data: { status: 'active', startTime: new Date() },
-    });
+    try {
+      // Only a pending auction may start; never reopen one being settled.
+      return await this.prisma.auction.update({
+        where: { id, status: 'pending' },
+        data: { status: 'active', startTime: new Date() },
+      });
+    } catch (error) {
+      if ((error as { code?: string }).code === 'P2025') {
+        throw new BadRequestException('Only a pending auction can be started');
+      }
+      throw error;
+    }
   }
 
   /**
@@ -92,10 +111,21 @@ export class AuctionService {
       where: { auctionId },
       orderBy: { createdAt: 'desc' },
       include: { user: true },
+      omit: { paymentId: true, settlementError: true },
     });
   }
 
-  async settleAuction(auctionId: string) {
-    return this.settlementService.settleAuction(auctionId);
+  async settleAuction(auctionId: string, companyId: string) {
+    return this.settlementService.settleAuction(auctionId, companyId);
+  }
+
+  private withEffectiveStatus<T extends { status: string; endTime: Date }>(
+    auction: T,
+    now: Date,
+  ): T {
+    if (auction.status === 'active' && auction.endTime <= now) {
+      return { ...auction, status: 'ended' };
+    }
+    return auction;
   }
 }

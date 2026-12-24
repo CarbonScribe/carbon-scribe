@@ -1,6 +1,7 @@
 import express from "express";
 import request from "supertest";
 import { describe, expect, it } from "vitest";
+import { LlmUnavailableError } from "../../llm/errors.js";
 import { errorHandler } from "./error-handler.js";
 
 function buildApp(thrown: unknown) {
@@ -54,5 +55,19 @@ describe("errorHandler", () => {
 
     expect(res.status).toBe(500);
     expect(res.body).toEqual({ error: "internal error" });
+  });
+
+  // #934: the Anthropic circuit breaker is open.
+  it("maps LlmUnavailableError to 503 with a Retry-After header", async () => {
+    const res = await request(buildApp(new LlmUnavailableError(7.2))).get(
+      "/boom",
+    );
+
+    expect(res.status).toBe(503);
+    expect(res.headers["retry-after"]).toBe("8");
+    expect(res.body).toMatchObject({
+      error: "llm_unavailable",
+      retryAfterSeconds: 8,
+    });
   });
 });

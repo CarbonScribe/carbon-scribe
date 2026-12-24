@@ -70,6 +70,44 @@ describe('AuctionService (Integration setup)', () => {
     });
   });
 
+  describe('read status', () => {
+    it('derives ended status for expired auctions without changing future auctions', async () => {
+      const expiredAuction = {
+        id: 'expired',
+        status: 'active',
+        endTime: new Date(Date.now() - 1),
+      };
+      const activeAuction = {
+        id: 'active',
+        status: 'active',
+        endTime: new Date(Date.now() + 60_000),
+      };
+      prismaService.auction.findMany.mockResolvedValue([
+        expiredAuction,
+        activeAuction,
+      ]);
+
+      const result = await service.getAuctions();
+
+      expect(result.map(({ status }) => status)).toEqual(['ended', 'active']);
+      expect(expiredAuction.status).toBe('active');
+    });
+
+    it('derives ended status for an expired auction detail response', async () => {
+      const auction = {
+        id: 'a1',
+        status: 'active',
+        endTime: new Date(Date.now() - 1),
+      };
+      prismaService.auction.findUnique.mockResolvedValue(auction);
+
+      const result = await service.getAuctionById('a1');
+
+      expect(result.status).toBe('ended');
+      expect(auction.status).toBe('active');
+    });
+  });
+
   describe('placeBid', () => {
     it('should delegate to BidProcessorService', async () => {
       bidProcessorService.processBid.mockResolvedValueOnce({ id: 'b1' });
@@ -93,8 +131,8 @@ describe('AuctionService (Integration setup)', () => {
         id: 'a1',
         status: 'settled',
       });
-      const result = await service.settleAuction('a1');
-      expect(settlementService.settleAuction).toHaveBeenCalledWith('a1');
+      const result = await service.settleAuction('a1', 'co1');
+      expect(settlementService.settleAuction).toHaveBeenCalledWith('a1', 'co1');
       expect(result.status).toBe('settled');
     });
   });

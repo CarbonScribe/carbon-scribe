@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { AppModule } from './app.module';
@@ -22,6 +23,36 @@ function parseCorsOrigins(value?: string): string[] {
   return origins.length > 0 ? origins : defaults;
 }
 
+/**
+ * Parses the TRUST_PROXY env var into an Express `trust proxy` setting.
+ * Accepts 'true'/'false', a hop count, a single IP/CIDR, or a
+ * comma-separated list of trusted proxies. Returns undefined when unset
+ * so Express keeps its default (trust nothing).
+ */
+function parseTrustProxy(
+  value?: string,
+): boolean | number | string | string[] | undefined {
+  const trimmed = (value ?? '').trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  const lowered = trimmed.toLowerCase();
+  if (lowered === 'true') {
+    return true;
+  }
+  if (lowered === 'false') {
+    return false;
+  }
+  if (/^\d+$/.test(trimmed)) {
+    return Number(trimmed);
+  }
+  const list = trimmed
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  return list.length === 1 ? list[0] : list;
+}
+
 function isLocalDevOrigin(origin: string, isProduction: boolean): boolean {
   // Localhost is never implicitly trusted in production (#646) — a
   // deployed instance must list it explicitly in CORS_ORIGINS like any
@@ -40,7 +71,13 @@ async function bootstrap() {
   // 50 MB per-file and 200 MB per-batch limits in ipfs.controller.ts.
   app.useBodyParser('json', { limit: '1mb' });
   app.useBodyParser('urlencoded', { extended: true, limit: '1mb' });
-  app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true }));
+  app.useGlobalPipes(
+    new ValidationPipe({
+      whitelist: true,
+      forbidNonWhitelisted: true,
+      transform: true,
+    }),
+  );
   app.enableShutdownHooks();
 
   const configService = app.get(ConfigService);
@@ -49,6 +86,19 @@ async function bootstrap() {
   const isDevelopment = process.env.NODE_ENV === 'development';
 
   const logger = new Logger('Bootstrap');
+
+  // Express `trust proxy` controls how request.ip is derived from
+  // X-Forwarded-For. Without it, clients can spoof their IP and defeat
+  // the IP whitelist guard (#918). Configure TRUST_PROXY with the
+  // addresses of your actual reverse proxies (IPs/CIDRs, hop count, or
+  // 'true'); it defaults to trusting nothing.
+  const trustProxy = parseTrustProxy(process.env.TRUST_PROXY);
+  if (trustProxy !== undefined) {
+    app.set('trust proxy', trustProxy);
+    logger.log(
+      `🌐 trust proxy: ${JSON.stringify(trustProxy)} (from TRUST_PROXY)`,
+    );
+  }
 
   // ============================================================================
   // Run Startup Validation

@@ -29,4 +29,12 @@ pub enum ContractError {
     /// MAX_REASON_LEN bytes, is not valid UTF-8, or contains control characters
     /// or Unicode line/paragraph separators.
     InvalidReason = 11,
+    /// No matching contract or delay update is pending.
+    NoPendingUpdate = 12,
+    /// The configured timelock has not elapsed.
+    TimeLockDelayNotMet = 13,
+    /// A timelock delay below the 48-hour minimum was requested.
+    InvalidTimeLockDelay = 14,
+    /// Adding the delay to the current ledger timestamp would overflow.
+    TimeLockTimestampOverflow = 15,
 }
