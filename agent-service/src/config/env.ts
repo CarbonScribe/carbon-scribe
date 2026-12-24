@@ -114,9 +114,11 @@ export const env = {
     "http://localhost:8080",
   ),
   mockProjectPortal:
+    boolean("AGENT_SERVICE_MOCK_UPSTREAMS") ||
     boolean("AGENT_SERVICE_MOCK_PROJECT_PORTAL") ||
     boolean("MOCK_PROJECT_PORTAL"),
   mockCorporatePlatform:
+    boolean("AGENT_SERVICE_MOCK_UPSTREAMS") ||
     boolean("AGENT_SERVICE_MOCK_CORPORATE_PLATFORM") ||
     boolean("MOCK_CORPORATE_PLATFORM"),
 

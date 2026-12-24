@@ -12,6 +12,7 @@ import {
   requestWithLogging,
   logSchemaValidationError,
 } from "./http-client.helper.js";
+import { mockPortfolio } from "./corporate-platform.client.fixtures.js";
 
 // Thin HTTP client for corporate-platform-backend (NestJS). Agent tools call
 // through here rather than hitting axios directly, so auth/base-URL/retry
@@ -229,6 +230,10 @@ async function getPortfolio(
   companyId: string,
   options: ClientCallOptions = {},
 ): Promise<Portfolio> {
+  if (env.mockCorporatePlatform) {
+    return { ...mockPortfolio, companyId };
+  }
+
   const context: CallContext = {
     clientName: "corporate-platform",
     operation: "getPortfolio",

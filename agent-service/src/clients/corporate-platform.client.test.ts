@@ -34,6 +34,7 @@ vi.mock("axios", async () => {
 
 const { corporatePlatformClient } =
   await import("./corporate-platform.client.js");
+const { env } = await import("../config/env.js");
 const { verifyServiceToken } = await import("../shared/auth/service-token.js");
 const { logger } = await import("../shared/logging/logger.js");
 const { mockPortfolioResponseBody, mockPortfolio } =
@@ -71,6 +72,20 @@ describe("corporatePlatformClient.getPortfolio", () => {
 
     expect(result).toEqual(mockPortfolio);
     expect(getMock).toHaveBeenCalledWith("/api/v1/portfolio/company-fixture-1");
+  });
+
+  it("returns fixture data without HTTP calls when upstream fixture mode is enabled", async () => {
+    env.mockCorporatePlatform = true;
+    try {
+      const result =
+        await corporatePlatformClient.getPortfolio("company-fixture-1");
+
+      expect(result.companyId).toBe("company-fixture-1");
+      expect(result.holdings).toHaveLength(2);
+      expect(getMock).not.toHaveBeenCalled();
+    } finally {
+      env.mockCorporatePlatform = false;
+    }
   });
 
   it("attaches a signed agent-service bearer token to outbound requests", async () => {
