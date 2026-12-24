@@ -32,6 +32,9 @@ pub enum TimeLockError {
     NoPendingAdmin = 13,
     NotPendingAdmin = 14,
     BatchTooLarge = 15,
+    /// The contract is paused for incident response; lock and release calls
+    /// are rejected until the admin calls `unpause`.
+    ContractPaused = 16,
 }
 
 /// Maximum token IDs accepted by either batch operation.
@@ -72,6 +75,8 @@ enum DataKey {
     VintageCheckContract,
     LockRecords,
     TtlConfig,
+    /// Incident pause switch (bool). Absent means not paused.
+    Paused,
 }
 
 // ---------------------------------------------------------------------------
@@ -140,6 +145,19 @@ pub struct VintageValidationConfigured {
     pub vintage_check_contract: Option<Address>,
     pub configured_by: Address,
     pub configured_at: u64,
+}
+
+#[contractevent]
+pub struct Paused {
+    pub paused_by: Address,
+    pub reason: String,
+    pub paused_at: u64,
+}
+
+#[contractevent]
+pub struct Unpaused {
+    pub unpaused_by: Address,
+    pub unpaused_at: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -244,6 +262,23 @@ fn emit_vintage_validation_configured(
     .publish(env);
 }
 
+fn emit_paused(env: &Env, paused_by: Address, reason: String) {
+    Paused {
+        paused_by,
+        reason,
+        paused_at: env.ledger().timestamp(),
+    }
+    .publish(env);
+}
+
+fn emit_unpaused(env: &Env, unpaused_by: Address) {
+    Unpaused {
+        unpaused_by,
+        unpaused_at: env.ledger().timestamp(),
+    }
+    .publish(env);
+}
+
 // ---------------------------------------------------------------------------
 // Contract
 // ---------------------------------------------------------------------------
@@ -330,6 +365,7 @@ impl TimeLock {
         unlock_timestamp: u64,
     ) -> Result<(), TimeLockError> {
         Self::require_initialized(&env)?;
+        Self::require_not_paused(&env)?;
         caller.require_auth();
 
         let now = env.ledger().timestamp();
@@ -392,6 +428,7 @@ impl TimeLock {
     /// it on behalf of inactive owners.
     pub fn release_if_eligible(env: Env, token_id: u32) -> Result<(), TimeLockError> {
         Self::require_initialized(&env)?;
+        Self::require_not_paused(&env)?;
 
         let mut records = Self::load_records(&env);
 
@@ -437,6 +474,9 @@ impl TimeLock {
     /// Skips tokens that are not yet eligible or not locked – does not revert.
     /// Returns the list of token IDs that were successfully released.
     pub fn batch_release(env: Env, token_ids: Vec<u32>) -> Result<Vec<u32>, TimeLockError> {
+        // Checked first, so a paused contract always reports ContractPaused
+        // rather than a batch-shape error.
+        Self::require_not_paused(&env)?;
         if token_ids.is_empty() {
             return Err(TimeLockError::EmptyBatch);
         }
@@ -498,6 +538,11 @@ impl TimeLock {
     }
 
     /// Admin-only override to release a token before its unlock time.
+    ///
+    /// Deliberately NOT blocked by `pause`: during an incident the admin must
+    /// still be able to return specific credits to their owners (for example,
+    /// a holder whose credit is caught up in the investigation) while the
+    /// permissionless paths stay frozen. It already requires admin auth.
     pub fn force_release(env: Env, token_id: u32) -> Result<(), TimeLockError> {
         Self::require_initialized(&env)?;
 
@@ -702,6 +747,43 @@ impl TimeLock {
     }
 
     // -----------------------------------------------------------------------
+    // Incident pause switch
+    // -----------------------------------------------------------------------
+
+    /// Pause the contract for incident response. Admin only.
+    ///
+    /// While paused, `lock_credit`, `release_if_eligible` and `batch_release`
+    /// fail with `TimeLockError::ContractPaused`. Still available:
+    /// - `force_release` (admin), so specific credits can be returned on purpose;
+    /// - read functions (`get_lock_status`, `get_all_locked`, `is_paused`, ...);
+    /// - admin configuration (`unpause`, `set_ttl`, `set_validate_vintage`,
+    ///   `propose_admin` / `accept_admin`);
+    /// - TTL pruning (`prune_expired`, `batch_prune_expired`), which moves no
+    ///   tokens.
+    ///
+    /// Calling `pause` while already paused is allowed and emits a new event,
+    /// so the admin can record an updated reason.
+    pub fn pause(env: Env, caller: Address, reason: String) -> Result<(), TimeLockError> {
+        Self::require_admin_caller(&env, &caller)?;
+        env.storage().instance().set(&DataKey::Paused, &true);
+        emit_paused(&env, caller, reason);
+        Ok(())
+    }
+
+    /// Resume normal operation after an incident. Admin only.
+    pub fn unpause(env: Env, caller: Address) -> Result<(), TimeLockError> {
+        Self::require_admin_caller(&env, &caller)?;
+        env.storage().instance().set(&DataKey::Paused, &false);
+        emit_unpaused(&env, caller);
+        Ok(())
+    }
+
+    /// Whether the incident pause is active.
+    pub fn is_paused(env: Env) -> bool {
+        Self::paused(&env)
+    }
+
+    // -----------------------------------------------------------------------
     // Admin helpers
     // -----------------------------------------------------------------------
 
@@ -834,6 +916,36 @@ impl TimeLock {
         } else {
             Err(TimeLockError::NotInitialized)
         }
+    }
+
+    fn paused(env: &Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::Paused)
+            .unwrap_or(false)
+    }
+
+    fn require_not_paused(env: &Env) -> Result<(), TimeLockError> {
+        if Self::paused(env) {
+            Err(TimeLockError::ContractPaused)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Checks that `caller` is the stored admin, then requires its auth.
+    fn require_admin_caller(env: &Env, caller: &Address) -> Result<(), TimeLockError> {
+        Self::require_initialized(env)?;
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(TimeLockError::NotInitialized)?;
+        if *caller != admin {
+            return Err(TimeLockError::Unauthorized);
+        }
+        caller.require_auth();
+        Ok(())
     }
 
     fn load_records(env: &Env) -> Map<u32, LockRecord> {
@@ -1665,5 +1777,272 @@ mod test {
         mock_ca_client.set_vintage(&101, &2024);
         let res_latest = client.try_lock_credit(&caller, &101, &latest);
         assert_eq!(res_latest, Ok(Ok(())));
+    }
+
+    // -----------------------------------------------------------------------
+    // Incident pause switch (#931)
+    // -----------------------------------------------------------------------
+
+    fn transfer_log(env: &Env, mock_ca_id: &Address) -> Vec<u32> {
+        env.invoke_contract(mock_ca_id, &Symbol::new(env, "get_transfer_log"), vec![env])
+    }
+
+    /// Initialised contract with token 7 locked by `owner` and the ledger
+    /// moved past its unlock time, so it is eligible for release.
+    fn setup_eligible_lock() -> (Env, Address, Address, Address, TimeLockClient<'static>) {
+        let (env, admin, mock_ca_id, client) = setup_with_mock();
+        client.initialize(&admin, &mock_ca_id, &false, &None, &86400);
+        let owner = Address::generate(&env);
+        let unlock = env.ledger().timestamp() + 1000;
+        client.lock_credit(&owner, &7, &unlock);
+        env.ledger().with_mut(|l| l.timestamp = unlock + 1);
+        (env, admin, mock_ca_id, owner, client)
+    }
+
+    fn reason(env: &Env) -> soroban_sdk::String {
+        soroban_sdk::String::from_str(env, "investigating carbon asset contract")
+    }
+
+    #[test]
+    fn test_is_paused_defaults_to_false() {
+        let (env, admin, _, client) = setup();
+        assert!(!client.is_paused());
+        client.initialize(&admin, &Address::generate(&env), &false, &None, &86400);
+        assert!(!client.is_paused());
+    }
+
+    #[test]
+    fn test_admin_can_pause_and_unpause_with_events() {
+        let (env, admin, _, client) = setup();
+        client.initialize(&admin, &Address::generate(&env), &false, &None, &86400);
+        env.ledger().with_mut(|l| l.timestamp = 5_000);
+
+        // events().all() holds only the last invocation's events, so check
+        // them before making any other contract call.
+        client.pause(&admin, &reason(&env));
+        assert_eq!(env.events().all().len(), 1);
+        let (event_name, fields) = last_event(&env);
+        assert_eq!(event_name, Symbol::new(&env, "paused"));
+        assert_eq!(
+            Address::try_from_val(&env, &fields.get(Symbol::new(&env, "paused_by")).unwrap())
+                .unwrap(),
+            admin
+        );
+        assert_eq!(
+            soroban_sdk::String::try_from_val(
+                &env,
+                &fields.get(Symbol::new(&env, "reason")).unwrap()
+            )
+            .unwrap(),
+            reason(&env)
+        );
+        assert_eq!(
+            u64::try_from_val(&env, &fields.get(Symbol::new(&env, "paused_at")).unwrap()).unwrap(),
+            5_000
+        );
+        assert!(client.is_paused());
+
+        env.ledger().with_mut(|l| l.timestamp = 6_000);
+        client.unpause(&admin);
+        assert_eq!(env.events().all().len(), 1);
+        let (event_name, fields) = last_event(&env);
+        assert_eq!(event_name, Symbol::new(&env, "unpaused"));
+        assert_eq!(
+            Address::try_from_val(&env, &fields.get(Symbol::new(&env, "unpaused_by")).unwrap())
+                .unwrap(),
+            admin
+        );
+        assert_eq!(
+            u64::try_from_val(&env, &fields.get(Symbol::new(&env, "unpaused_at")).unwrap())
+                .unwrap(),
+            6_000
+        );
+        assert!(!client.is_paused());
+    }
+
+    #[test]
+    fn test_pause_and_unpause_require_admin_auth() {
+        let (env, admin, _, client) = setup();
+        client.initialize(&admin, &Address::generate(&env), &false, &None, &86400);
+
+        client.pause(&admin, &reason(&env));
+        let auths = env.auths();
+        assert_eq!(auths.len(), 1);
+        assert_eq!(auths.get(0).unwrap().0, admin);
+
+        client.unpause(&admin);
+        let auths = env.auths();
+        assert_eq!(auths.len(), 1);
+        assert_eq!(auths.get(0).unwrap().0, admin);
+    }
+
+    #[test]
+    fn test_non_admin_cannot_pause_or_unpause() {
+        let (env, admin, _, client) = setup();
+        client.initialize(&admin, &Address::generate(&env), &false, &None, &86400);
+        let attacker = Address::generate(&env);
+
+        assert_eq!(
+            client.try_pause(&attacker, &reason(&env)),
+            Err(Ok(TimeLockError::Unauthorized))
+        );
+        assert!(!client.is_paused());
+        assert!(env.events().all().is_empty());
+
+        client.pause(&admin, &reason(&env));
+        assert_eq!(
+            client.try_unpause(&attacker),
+            Err(Ok(TimeLockError::Unauthorized))
+        );
+        assert!(client.is_paused());
+    }
+
+    #[test]
+    fn test_pause_before_initialize_fails() {
+        let (env, admin, _, client) = setup();
+        assert_eq!(
+            client.try_pause(&admin, &reason(&env)),
+            Err(Ok(TimeLockError::NotInitialized))
+        );
+        assert_eq!(
+            client.try_unpause(&admin),
+            Err(Ok(TimeLockError::NotInitialized))
+        );
+    }
+
+    #[test]
+    fn test_lock_credit_fails_while_paused() {
+        let (env, admin, mock_ca_id, client) = setup_with_mock();
+        client.initialize(&admin, &mock_ca_id, &false, &None, &86400);
+        client.pause(&admin, &reason(&env));
+
+        let caller = Address::generate(&env);
+        let unlock = env.ledger().timestamp() + 1000;
+        assert_eq!(
+            client.try_lock_credit(&caller, &9, &unlock),
+            Err(Ok(TimeLockError::ContractPaused))
+        );
+        assert_eq!(client.get_lock_status(&9), None);
+        assert_eq!(transfer_log(&env, &mock_ca_id).len(), 0);
+
+        // Works again once unpaused.
+        client.unpause(&admin);
+        client.lock_credit(&caller, &9, &unlock);
+        assert!(client.get_lock_status(&9).is_some());
+    }
+
+    #[test]
+    fn test_release_if_eligible_fails_while_paused() {
+        let (env, admin, mock_ca_id, _owner, client) = setup_eligible_lock();
+        client.pause(&admin, &reason(&env));
+
+        assert_eq!(
+            client.try_release_if_eligible(&7),
+            Err(Ok(TimeLockError::ContractPaused))
+        );
+        assert!(client.get_lock_status(&7).is_some());
+        // Only the lock's transfer_token_from; no release transfer.
+        assert_eq!(transfer_log(&env, &mock_ca_id).len(), 1);
+
+        client.unpause(&admin);
+        client.release_if_eligible(&7);
+        assert_eq!(client.get_lock_status(&7), None);
+        assert_eq!(transfer_log(&env, &mock_ca_id).len(), 2);
+    }
+
+    #[test]
+    fn test_batch_release_fails_while_paused() {
+        let (env, admin, mock_ca_id, _owner, client) = setup_eligible_lock();
+        client.pause(&admin, &reason(&env));
+
+        assert_eq!(
+            client.try_batch_release(&vec![&env, 7u32]),
+            Err(Ok(TimeLockError::ContractPaused))
+        );
+        // The pause is reported before batch-shape validation.
+        assert_eq!(
+            client.try_batch_release(&Vec::<u32>::new(&env)),
+            Err(Ok(TimeLockError::ContractPaused))
+        );
+        assert!(client.get_lock_status(&7).is_some());
+        assert_eq!(transfer_log(&env, &mock_ca_id).len(), 1);
+
+        client.unpause(&admin);
+        let released = client.batch_release(&vec![&env, 7u32]);
+        assert_eq!(released, vec![&env, 7u32]);
+    }
+
+    #[test]
+    fn test_force_release_still_works_while_paused() {
+        let (env, admin, mock_ca_id, owner, client) = setup_eligible_lock();
+        client.pause(&admin, &reason(&env));
+
+        client.force_release(&7);
+
+        let (event_name, fields) = last_event(&env);
+        assert_eq!(event_name, Symbol::new(&env, "force_release"));
+        assert_eq!(
+            Address::try_from_val(&env, &fields.get(Symbol::new(&env, "owner")).unwrap()).unwrap(),
+            owner
+        );
+        assert_eq!(client.get_lock_status(&7), None);
+        assert_eq!(transfer_log(&env, &mock_ca_id).len(), 2);
+        assert!(client.is_paused());
+    }
+
+    #[test]
+    fn test_ttl_pruning_still_works_while_paused() {
+        let (env, admin, mock_ca_id, _owner, client) = setup_eligible_lock();
+        let record = client.get_lock_status(&7).unwrap();
+        // Past unlock + TTL (86400s), so the record is prunable.
+        env.ledger()
+            .with_mut(|l| l.timestamp = record.unlock_timestamp + 86_400);
+        client.pause(&admin, &reason(&env));
+
+        client.prune_expired(&7);
+
+        assert_eq!(client.get_lock_status(&7), None);
+        // Pruning moves no tokens: only the original lock transfer.
+        assert_eq!(transfer_log(&env, &mock_ca_id).len(), 1);
+    }
+
+    #[test]
+    fn test_read_functions_work_while_paused() {
+        let (env, admin, _mock_ca_id, owner, client) = setup_eligible_lock();
+        let record = client.get_lock_status(&7).unwrap();
+        client.pause(&admin, &reason(&env));
+
+        assert_eq!(client.get_lock_status(&7), Some(record.clone()));
+        assert_eq!(client.get_all_locked(), vec![&env, record.clone()]);
+        assert_eq!(client.get_record_count(), 1);
+        assert_eq!(client.get_tokens_locked_until(&0), vec![&env, 7u32]);
+        assert_eq!(client.get_ttl_config().unwrap().ttl_seconds, 86400);
+        assert_eq!(client.get_admin(), Some(admin));
+        assert_eq!(client.get_pending_admin(), None);
+        assert_eq!(client.get_max_batch_size(), MAX_BATCH_SIZE);
+        assert_eq!(client.version(), 1);
+        assert_eq!(record.owner, owner);
+        assert!(client.is_paused());
+    }
+
+    #[test]
+    fn test_pause_again_updates_reason() {
+        let (env, admin, _, client) = setup();
+        client.initialize(&admin, &Address::generate(&env), &false, &None, &86400);
+        client.pause(&admin, &reason(&env));
+
+        let updated = soroban_sdk::String::from_str(&env, "root cause found, keep paused");
+        client.pause(&admin, &updated);
+        let (event_name, fields) = last_event(&env);
+        assert_eq!(event_name, Symbol::new(&env, "paused"));
+        assert_eq!(
+            soroban_sdk::String::try_from_val(
+                &env,
+                &fields.get(Symbol::new(&env, "reason")).unwrap()
+            )
+            .unwrap(),
+            updated
+        );
+        assert!(client.is_paused());
     }
 }
