@@ -93,9 +93,9 @@ export class AuctionController {
   @Post(':id/settle')
   @Permissions(CREDIT_PURCHASE)
   async settleAuction(
-    @CurrentUser() _user: JwtPayload,
+    @CurrentUser() user: JwtPayload,
     @Param('id') auctionId: string,
   ) {
-    return this.auctionService.settleAuction(auctionId);
+    return this.auctionService.settleAuction(auctionId, user.companyId);
   }
 }

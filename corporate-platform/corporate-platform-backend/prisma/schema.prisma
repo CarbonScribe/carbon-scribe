@@ -438,7 +438,6 @@ model User {
   teamMembership      TeamMember?
   retirements         Retirement[]
   bids                Bid[]
-  wonAuctions         Auction[]
   retirementSchedules RetirementSchedule[]
   auditLogs           AuditLog[]
   auditEvents         AuditEvent[]
@@ -688,9 +687,8 @@ model Auction {
   endTime           DateTime
   lastPriceUpdate   DateTime
   status            String
-  winnerId          String?
-  winner            User?    @relation(fields: [winnerId], references: [id])
-  finalPrice        Float?
+  clearingPrice     Float?
+  totalSold         Int?
   bids              Bid[]
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
@@ -711,6 +709,12 @@ model Bid {
   quantity  Int
   status    String
   idempotencyKey String?
+  settlementStatus String @default("pending") // pending, ordered, paid, transferred
+  settlementError  String?
+  paymentId        String?
+  notifiedAt       DateTime?
+  claimedAt        DateTime? // lease held around external calls
+  order            Order?
   createdAt DateTime @default(now())
 
   @@index([auctionId])
@@ -861,6 +865,8 @@ model Order {
   total           Float
   status          String
   paymentMethod   String
+  bidId           String?   @unique
+  bid             Bid?      @relation(fields: [bidId], references: [id])
   paymentId       String?
   transactionHash String?
   notes           String?

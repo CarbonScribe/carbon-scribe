@@ -87,6 +87,53 @@ export class PortfolioService {
     };
   }
 
+  /** Add acquired credits to a company's holdings in the caller's transaction. */
+  async addHolding(
+    tx: any,
+    input: {
+      companyId: string;
+      creditId: string;
+      quantity: number;
+      price: number;
+    },
+  ) {
+    const { companyId, creditId, quantity, price } = input;
+    const portfolio = await tx.portfolio.upsert({
+      where: { companyId },
+      create: { companyId },
+      update: {},
+    });
+    // Serialise the read-modify-write of the average purchase price.
+    await tx.$queryRaw`SELECT "id" FROM "portfolios" WHERE "id" = ${portfolio.id} FOR UPDATE`;
+
+    const key = {
+      portfolioId_creditId: { portfolioId: portfolio.id, creditId },
+    };
+    const existing = await tx.portfolioHolding.findUnique({ where: key });
+    const total = (existing?.quantity ?? 0) + quantity;
+    const purchasePrice =
+      ((existing?.quantity ?? 0) * (existing?.purchasePrice ?? 0) +
+        quantity * price) /
+      total;
+
+    return tx.portfolioHolding.upsert({
+      where: key,
+      create: {
+        portfolioId: portfolio.id,
+        creditId,
+        quantity,
+        purchasePrice: price,
+        purchaseDate: new Date(),
+        currentValue: quantity * price,
+      },
+      update: {
+        quantity: total,
+        purchasePrice,
+        currentValue: (existing?.currentValue ?? 0) + quantity * price,
+      },
+    });
+  }
+
   async getPortfolioAnalytics(companyId: string) {
     const [summary, performance, composition, timeline, risk] =
       await Promise.all([

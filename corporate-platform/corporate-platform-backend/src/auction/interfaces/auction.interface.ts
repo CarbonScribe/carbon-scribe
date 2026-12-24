@@ -12,8 +12,8 @@ export interface IAuction {
   endTime: Date;
   lastPriceUpdate: Date;
   status: 'pending' | 'active' | 'ended' | 'settled' | 'cancelled';
-  winnerId?: string;
-  finalPrice?: number;
+  clearingPrice?: number;
+  totalSold?: number;
   createdAt: Date;
   updatedAt: Date;
 }

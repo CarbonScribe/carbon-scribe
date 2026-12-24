@@ -1,4 +1,9 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
 import { PrismaService } from '../shared/database/prisma.service';
 import { CreateAuctionDto } from './dto/create-auction.dto';
 import { PlaceBidDto } from './dto/place-bid.dto';
@@ -51,7 +56,10 @@ export class AuctionService {
   async getAuctionById(id: string) {
     const auction = await this.prisma.auction.findUnique({
       where: { id },
-      include: { credit: true, bids: true },
+      include: {
+        credit: true,
+        bids: { omit: { paymentId: true, settlementError: true } },
+      },
     });
 
     if (!auction) {
@@ -66,10 +74,18 @@ export class AuctionService {
   }
 
   async startAuction(id: string) {
-    return this.prisma.auction.update({
-      where: { id },
-      data: { status: 'active', startTime: new Date() },
-    });
+    try {
+      // Only a pending auction may start; never reopen one being settled.
+      return await this.prisma.auction.update({
+        where: { id, status: 'pending' },
+        data: { status: 'active', startTime: new Date() },
+      });
+    } catch (error) {
+      if ((error as { code?: string }).code === 'P2025') {
+        throw new BadRequestException('Only a pending auction can be started');
+      }
+      throw error;
+    }
   }
 
   /**
@@ -95,11 +111,12 @@ export class AuctionService {
       where: { auctionId },
       orderBy: { createdAt: 'desc' },
       include: { user: true },
+      omit: { paymentId: true, settlementError: true },
     });
   }
 
-  async settleAuction(auctionId: string) {
-    return this.settlementService.settleAuction(auctionId);
+  async settleAuction(auctionId: string, companyId: string) {
+    return this.settlementService.settleAuction(auctionId, companyId);
   }
 
   private withEffectiveStatus<T extends { status: string; endTime: Date }>(
