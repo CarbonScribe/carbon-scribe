@@ -12,8 +12,24 @@ import {
   ValidateNested,
 } from 'class-validator';
 
-/** Batches larger than this must be split — kept in sync with the frontend's MAX_BATCH_SIZE. */
-export const MAX_BATCH_TRANSFER_SIZE = 100;
+export const DEFAULT_MAX_BATCH_TRANSFERS = 100;
+
+function getMaxBatchTransferSize(): number {
+  const configuredLimit = process.env.MAX_BATCH_TRANSFERS;
+  if (configuredLimit === undefined) {
+    return DEFAULT_MAX_BATCH_TRANSFERS;
+  }
+
+  const limit = Number(configuredLimit);
+  if (!Number.isSafeInteger(limit) || limit < 1) {
+    throw new Error('MAX_BATCH_TRANSFERS must be a positive safe integer');
+  }
+
+  return limit;
+}
+
+/** Batches larger than this must be split. Keep the default in sync with the frontend. */
+export const MAX_BATCH_TRANSFER_SIZE = getMaxBatchTransferSize();
 
 export class InitiateTransferDto {
   @IsString()
