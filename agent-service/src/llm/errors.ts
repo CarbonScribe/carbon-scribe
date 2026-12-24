@@ -7,6 +7,25 @@ export type ErrorCategory =
   | "timeout"
   | "unknown";
 
+/**
+ * Thrown when the Anthropic circuit breaker (#934) is open (or half-open
+ * with every probe slot taken), so an agent run is rejected before it sends
+ * any request. The error handler maps it to 503 with a Retry-After header,
+ * so callers can tell "LLM unavailable" apart from a slow or failed run.
+ */
+export class LlmUnavailableError extends Error {
+  readonly retryAfterSeconds: number;
+
+  constructor(retryAfterSeconds: number, message?: string) {
+    super(
+      message ??
+        "Anthropic API is temporarily unavailable (circuit breaker open)",
+    );
+    this.name = "LlmUnavailableError";
+    this.retryAfterSeconds = Math.max(1, Math.ceil(retryAfterSeconds));
+  }
+}
+
 export interface ClassifiedError {
   category: ErrorCategory;
   message: string;

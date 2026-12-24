@@ -1,4 +1,5 @@
 import type { NextFunction, Request, Response } from "express";
+import { LlmUnavailableError } from "../../llm/errors.js";
 import { logger } from "../logging/logger.js";
 
 // body-parser throws this (via the `http-errors` package) when a request
@@ -20,6 +21,29 @@ export function errorHandler(
   res: Response,
   _next: NextFunction,
 ): void {
+  // Anthropic circuit breaker open (#934): an expected, already-logged
+  // condition, so warn rather than error, and give callers 503 +
+  // Retry-After so they can tell "LLM unavailable" from a slow run.
+  if (err instanceof LlmUnavailableError) {
+    logger.warn(
+      {
+        method: req.method,
+        path: req.path,
+        requestId: req.requestId ?? req.headers["x-request-id"],
+        retryAfterSeconds: err.retryAfterSeconds,
+      },
+      "Request rejected: LLM unavailable",
+    );
+    res.setHeader("Retry-After", String(err.retryAfterSeconds));
+    res.status(503).json({
+      error: "llm_unavailable",
+      message: err.message,
+      retryAfterSeconds: err.retryAfterSeconds,
+      requestId: req.requestId,
+    });
+    return;
+  }
+
   logger.error(
     {
       error: err,
