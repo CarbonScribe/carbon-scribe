@@ -14,7 +14,7 @@ export class DevBootstrapSeedService implements OnApplicationBootstrap {
     }
     if (!this.isDatabaseLocal() && !this.hasNonLocalDatabaseOverride()) {
       this.logger.error(
-        'DEV seed refused: DATABASE_URL does not point to a local database. Set DEV_SEED_ALLOW_NON_LOCAL_DATABASE=true or DEV_SEED_ALLOW_NON_LOCAL_DB=true only for an explicitly approved database.',
+        'DEV seed refused: DATABASE_URL does not point to a local database. Set DEV_SEED_ALLOW_NON_LOCAL_DATABASE=true only for an explicitly approved database.',
       );
       return;
     }
@@ -94,18 +94,15 @@ export class DevBootstrapSeedService implements OnApplicationBootstrap {
 
   private shouldSeed(): boolean {
     const environment = process.env.NODE_ENV;
-    const enabled = (process.env.DEV_SEED_ENABLED || '').toLowerCase() === 'true';
-    return (
-      enabled &&
-      (environment === 'development' || environment === 'test')
-    );
+    const enabled =
+      (process.env.DEV_SEED_ENABLED || '').toLowerCase() === 'true';
+    return enabled && (environment === 'development' || environment === 'test');
   }
 
   private hasNonLocalDatabaseOverride(): boolean {
     return (
       (process.env.DEV_SEED_ALLOW_NON_LOCAL_DATABASE || '').toLowerCase() ===
-        'true' ||
-      (process.env.DEV_SEED_ALLOW_NON_LOCAL_DB || '').toLowerCase() === 'true'
+      'true'
     );
   }
 

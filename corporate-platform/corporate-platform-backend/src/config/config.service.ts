@@ -213,16 +213,6 @@ export class ConfigService {
       serviceName: value.SERVICE_NAME,
     };
 
-    if (
-      value.DEV_SEED_ENABLED &&
-      app.nodeEnv !== 'development' &&
-      app.nodeEnv !== 'test'
-    ) {
-      throw new Error(
-        'DEV_SEED_ENABLED=true is only allowed when NODE_ENV is development or test',
-      );
-    }
-
     // Basic production validation (additional validation handled by StartupValidator)
     const isProductionLike = isProductionLikeEnvironment(value);
 

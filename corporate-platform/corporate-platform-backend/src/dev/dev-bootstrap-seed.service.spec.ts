@@ -12,7 +12,11 @@ describe('DevBootstrapSeedService', () => {
   beforeEach(() => {
     process.env = { ...originalEnv };
     prisma = {
-      company: { upsert: jest.fn().mockResolvedValue({ id: 'seed-dev-company', name: 'Acme Corp' }) },
+      company: {
+        upsert: jest
+          .fn()
+          .mockResolvedValue({ id: 'seed-dev-company', name: 'Acme Corp' }),
+      },
       user: {
         findUnique: jest.fn().mockResolvedValue(null),
         create: jest.fn().mockResolvedValue({}),
