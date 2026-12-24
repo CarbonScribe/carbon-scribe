@@ -1,4 +1,4 @@
-import { newDb } from "pg-mem";
+import { newAgentServiceDb } from "../../test-utils/pg-mem.js";
 import { beforeEach, describe, expect, it } from "vitest";
 import { migrateAuditLogSchema } from "../audit/audit-log.migrate.js";
 import type { Queryable } from "../audit/audit-log.service.js";
@@ -28,7 +28,7 @@ describe("PostgresOutboxRepository audit", () => {
   let action: ClaimedAction;
 
   beforeEach(async () => {
-    const db = newDb();
+    const db = newAgentServiceDb();
     const { Pool } = db.adapters.createPg();
     pool = new Pool() as unknown as Queryable;
     await migrateAuditLogSchema(pool);
