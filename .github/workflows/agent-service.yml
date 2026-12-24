@@ -4,10 +4,12 @@ on:
   push:
     paths:
       - 'agent-service/**'
+      - '.github/workflows/agent-service.yml'
     branches: [main, develop]
   pull_request:
     paths:
       - 'agent-service/**'
+      - '.github/workflows/agent-service.yml'
     branches: [main, develop]
   workflow_dispatch:
 
@@ -133,4 +135,108 @@ jobs:
             pnpm run build
           else
             npm run build
+          fi
+
+  # ----------------------------------
+  # Kubernetes manifests (#933): render every Kustomize target and validate
+  # it, plus the Secret template, against the Kubernetes API schemas.
+  # ----------------------------------
+  k8s-manifests:
+    runs-on: ubuntu-latest
+
+    env:
+      KUSTOMIZE_VERSION: 5.4.3
+      KUBECONFORM_VERSION: 0.6.7
+      KUBERNETES_VERSION: 1.30.0
+
+    defaults:
+      run:
+        working-directory: ./agent-service/k8s
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install kustomize and kubeconform
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv${KUSTOMIZE_VERSION}/kustomize_v${KUSTOMIZE_VERSION}_linux_amd64.tar.gz" | tar xz
+          curl -fsSL "https://github.com/yannh/kubeconform/releases/download/v${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" | tar xz
+          echo "$PWD" >> "$GITHUB_PATH"
+
+      - name: Build and validate manifests
+        run: |
+          set -euo pipefail
+          for target in base overlays/staging overlays/production; do
+            echo "::group::${target}"
+            kustomize build "${target}" | kubeconform -strict -summary \
+              -kubernetes-version "${KUBERNETES_VERSION}" -
+            echo "::endgroup::"
+          done
+          kubeconform -strict -summary -kubernetes-version "${KUBERNETES_VERSION}" \
+            base/secret.example.yaml
+
+  # ----------------------------------
+  # Container smoke test (#933): run the production image with the same
+  # hardening the Deployment applies (non-root UID 10001, read-only root
+  # filesystem, all capabilities dropped, no privilege escalation), check
+  # liveness, then check SIGTERM drains and exits 0 within the grace period.
+  # ----------------------------------
+  container-smoke:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: agent_service
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t agent-service:ci ./agent-service
+
+      - name: Run hardened container
+        run: |
+          docker run -d --name agent-service --network host \
+            --read-only --tmpfs /tmp:rw,size=64m \
+            --user 10001:10001 --cap-drop ALL \
+            --security-opt no-new-privileges \
+            -e AGENT_AUDIT_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/agent_service \
+            -e ANTHROPIC_API_KEY=ci-placeholder \
+            -e SHUTDOWN_TIMEOUT_MS=15000 \
+            agent-service:ci
+
+      - name: Wait for liveness
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:4500/health/liveness; then
+              echo; echo "liveness OK"; exit 0
+            fi
+            sleep 2
+          done
+          echo "agent-service never became live"
+          docker logs agent-service
+          exit 1
+
+      - name: Graceful shutdown exits 0 within the grace period
+        run: |
+          # 30s matches terminationGracePeriodSeconds in k8s/base/deployment.yaml.
+          docker stop -t 30 agent-service
+          code=$(docker inspect -f '{{.State.ExitCode}}' agent-service)
+          docker logs agent-service | tail -n 20
+          if [ "$code" != "0" ]; then
+            echo "expected exit code 0 after SIGTERM, got $code"
+            exit 1
           fi

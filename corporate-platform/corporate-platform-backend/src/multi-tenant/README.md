@@ -57,7 +57,11 @@ Public endpoints (auth entrypoints and external webhooks) are allowlisted to run
 
 System-wide override is supported through:
 
-- `TENANT_SYSTEM_BYPASS_TOKEN`
+- `TENANT_SYSTEM_BYPASS_TOKEN` — a comma-separated list of tokens (each
+  at least 32 bytes; see `src/security/README.md` for the full bypass
+  token inventory and rotation procedure)
 - request header `x-tenant-bypass-token`
 
-When valid, `bypassIsolation` is enabled for that request.
+When a valid token is presented, `bypassIsolation` is enabled for that
+request and the use is recorded as a `tenant.bypass.used` security
+event. Token comparison is constant-time.

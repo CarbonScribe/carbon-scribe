@@ -8,6 +8,7 @@ import { alertTriageRouter } from "../agents/alert-triage/alert-triage.controlle
 import { approvalsRouter } from "../shared/approvals/approvals.controller.js";
 import { openapiRouter } from "../openapi/openapi.controller.js";
 import { rateLimit } from "../shared/middleware/rate-limit.js";
+import { requireLlmAvailable } from "../shared/middleware/llm-availability.js";
 
 export const router = Router();
 
@@ -19,23 +20,35 @@ router.use(openapiRouter);
 // orchestrator (kubelet, ECS agent), not by an authenticated caller.
 router.use("/health", healthRouter);
 
+// Agent routes fail fast with 503 while the Anthropic circuit breaker is
+// open (#934), after auth and rate limiting so unauthenticated callers
+// still get 401 and the breaker state isn't exposed to them.
 router.use(
   "/agents/discovery",
   requireInternalAuth,
   rateLimit,
+  requireLlmAvailable,
   discoveryRouter,
 );
-router.use("/agents/pdd-draft", requireInternalAuth, rateLimit, pddDraftRouter);
+router.use(
+  "/agents/pdd-draft",
+  requireInternalAuth,
+  rateLimit,
+  requireLlmAvailable,
+  pddDraftRouter,
+);
 router.use(
   "/agents/compliance-report",
   requireInternalAuth,
   rateLimit,
+  requireLlmAvailable,
   complianceReportRouter,
 );
 router.use(
   "/agents/alert-triage",
   requireInternalAuth,
   rateLimit,
+  requireLlmAvailable,
   alertTriageRouter,
 );
 router.use("/approvals", requireInternalAuth, approvalsRouter);

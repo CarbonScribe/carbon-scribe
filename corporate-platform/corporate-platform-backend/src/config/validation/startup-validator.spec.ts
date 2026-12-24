@@ -33,6 +33,10 @@ describe('StartupValidator', () => {
       'CCDCE6N7Q27TZW6Z6W3DPDCNOGHWFSOQUQPSRRZIY7AEHNOYZMNFDFVU';
     process.env.METHODOLOGY_LIBRARY_CONTRACT_ID =
       'CDQXMVTNCAN4KKPFOAMAAKU4B7LNNQI7F6EX2XIGKVNPJPKGWGM35BTP';
+    // Bypass tokens are read directly from process.env (#918) — keep them
+    // unset for the "all checks pass" baseline.
+    delete process.env.ADMIN_SECURITY_OVERRIDE_TOKEN;
+    delete process.env.TENANT_SYSTEM_BYPASS_TOKEN;
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -480,6 +484,52 @@ describe('StartupValidator', () => {
           ),
         ]),
       );
+    });
+  });
+
+  // #918
+  describe('Bypass token validation', () => {
+    it('fails startup when a bypass token is shorter than 32 bytes', async () => {
+      process.env.ADMIN_SECURITY_OVERRIDE_TOKEN = 'short-token';
+
+      const result = await startupValidator.validateStartup();
+
+      expect(result.valid).toBe(false);
+      expect(result.errors).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining('ADMIN_SECURITY_OVERRIDE_TOKEN'),
+          expect.stringContaining('shorter than 32 bytes'),
+        ]),
+      );
+    });
+
+    it('fails startup when one token in a rotation list is too short', async () => {
+      process.env.TENANT_SYSTEM_BYPASS_TOKEN = `${'a'.repeat(40)},tiny`;
+
+      const result = await startupValidator.validateStartup();
+
+      expect(result.valid).toBe(false);
+      expect(result.errors).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining('TENANT_SYSTEM_BYPASS_TOKEN'),
+        ]),
+      );
+    });
+
+    it('passes with a comma-separated rotation list of sufficiently long tokens', async () => {
+      process.env.ADMIN_SECURITY_OVERRIDE_TOKEN = `${'a'.repeat(40)}, ${'b'.repeat(40)}`;
+      process.env.TENANT_SYSTEM_BYPASS_TOKEN = 'c'.repeat(40);
+
+      const result = await startupValidator.validateStartup();
+
+      expect(result.valid).toBe(true);
+      expect(result.errors).toHaveLength(0);
+    });
+
+    it('passes when bypass tokens are unset (bypass disabled)', async () => {
+      const result = await startupValidator.validateStartup();
+
+      expect(result.valid).toBe(true);
     });
   });
 });

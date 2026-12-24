@@ -87,7 +87,7 @@ export const openApiSpec = {
         tags: ["Health"],
         summary: "Readiness probe",
         description:
-          "Performs parallel time-boxed checks against the Anthropic API, corporate-platform-backend, and project-portal-backend. Returns 200 if all three dependencies are healthy, or 503 with per-dependency diagnostics if any check fails or times out.",
+          "Performs parallel time-boxed checks against the Anthropic API, corporate-platform-backend, and project-portal-backend. Returns 200 if all three dependencies are healthy, or 503 with per-dependency diagnostics if any check fails or times out. Also reports the Anthropic circuit breaker state; while the breaker is open the Anthropic check is reported unhealthy without calling the API.",
         operationId: "getReadiness",
         responses: {
           "200": {
@@ -106,6 +106,15 @@ export const openApiSpec = {
                     anthropic: { status: "healthy", latencyMs: 145 },
                     corporatePlatform: { status: "healthy", latencyMs: 42 },
                     projectPortal: { status: "healthy", latencyMs: 38 },
+                  },
+                  circuitBreaker: {
+                    state: "closed",
+                    enabled: true,
+                    failuresInWindow: 0,
+                    failureThreshold: 5,
+                    windowMs: 60000,
+                    openDurationMs: 30000,
+                    halfOpenProbes: 1,
                   },
                 },
               },
@@ -130,6 +139,15 @@ export const openApiSpec = {
                       error: "corporate-platform reachability check timed out",
                     },
                     projectPortal: { status: "healthy", latencyMs: 38 },
+                  },
+                  circuitBreaker: {
+                    state: "closed",
+                    enabled: true,
+                    failuresInWindow: 0,
+                    failureThreshold: 5,
+                    windowMs: 60000,
+                    openDurationMs: 30000,
+                    halfOpenProbes: 1,
                   },
                 },
               },
@@ -213,6 +231,9 @@ export const openApiSpec = {
           },
           "502": {
             $ref: "#/components/responses/AgentRunFailure",
+          },
+          "503": {
+            $ref: "#/components/responses/LlmUnavailable",
           },
         },
       },
@@ -298,6 +319,9 @@ export const openApiSpec = {
           "502": {
             $ref: "#/components/responses/AgentRunFailure",
           },
+          "503": {
+            $ref: "#/components/responses/LlmUnavailable",
+          },
         },
       },
     },
@@ -380,6 +404,9 @@ export const openApiSpec = {
           "502": {
             $ref: "#/components/responses/AgentRunFailure",
           },
+          "503": {
+            $ref: "#/components/responses/LlmUnavailable",
+          },
         },
       },
     },
@@ -455,6 +482,9 @@ export const openApiSpec = {
           },
           "502": {
             $ref: "#/components/responses/AgentRunFailure",
+          },
+          "503": {
+            $ref: "#/components/responses/LlmUnavailable",
           },
         },
       },
@@ -776,6 +806,31 @@ export const openApiSpec = {
           },
         },
       },
+      LlmUnavailable: {
+        description:
+          "The Anthropic circuit breaker is open: recent Anthropic API calls failed (5xx/529, 429, connection errors or timeouts), so the run was rejected without calling the LLM. Retry after the number of seconds in the Retry-After header.",
+        headers: {
+          "Retry-After": {
+            description:
+              "Seconds until the circuit breaker allows requests again",
+            schema: { type: "integer", minimum: 1 },
+          },
+        },
+        content: {
+          "application/json": {
+            schema: {
+              $ref: "#/components/schemas/LlmUnavailableErrorResponse",
+            },
+            example: {
+              error: "llm_unavailable",
+              message:
+                "Anthropic API is temporarily unavailable (circuit breaker open)",
+              retryAfterSeconds: 30,
+              requestId: "9f1c2a3e-1b2c-4d5e-8f90-123456789abc",
+            },
+          },
+        },
+      },
       AgentRunFailure: {
         description:
           "Agent execution encountered an LLM provider error, parsing issue, tool failure, or refusal",
@@ -884,10 +939,61 @@ export const openApiSpec = {
           },
         },
       },
+      CircuitBreakerState: {
+        type: "object",
+        description: "State of the Anthropic circuit breaker",
+        required: [
+          "state",
+          "enabled",
+          "failuresInWindow",
+          "failureThreshold",
+          "windowMs",
+          "openDurationMs",
+          "halfOpenProbes",
+        ],
+        properties: {
+          state: { type: "string", enum: ["closed", "open", "half-open"] },
+          enabled: { type: "boolean" },
+          failuresInWindow: { type: "integer", example: 0 },
+          failureThreshold: { type: "integer", example: 5 },
+          windowMs: { type: "integer", example: 60000 },
+          openDurationMs: { type: "integer", example: 30000 },
+          halfOpenProbes: { type: "integer", example: 1 },
+          openedAt: {
+            type: "string",
+            format: "date-time",
+            description:
+              "When the breaker last opened (open or half-open only)",
+          },
+          retryAfterSeconds: {
+            type: "integer",
+            description: "Seconds until probes are allowed (open only)",
+          },
+        },
+      },
+      LlmUnavailableErrorResponse: {
+        type: "object",
+        required: ["error", "message", "retryAfterSeconds"],
+        properties: {
+          error: { type: "string", enum: ["llm_unavailable"] },
+          message: { type: "string" },
+          retryAfterSeconds: { type: "integer", minimum: 1 },
+          requestId: { type: "string" },
+        },
+      },
       HealthReadinessResponse: {
         type: "object",
-        required: ["status", "timestamp", "uptimeSeconds", "checks"],
+        required: [
+          "status",
+          "timestamp",
+          "uptimeSeconds",
+          "checks",
+          "circuitBreaker",
+        ],
         properties: {
+          circuitBreaker: {
+            $ref: "#/components/schemas/CircuitBreakerState",
+          },
           status: {
             type: "string",
             enum: ["healthy", "unhealthy"],

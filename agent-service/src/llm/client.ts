@@ -1,6 +1,7 @@
 import Anthropic, { type Middleware } from "@anthropic-ai/sdk";
 import { env } from "../config/env.js";
 import { logger } from "../shared/logging/logger.js";
+import { circuitBreakerMiddleware } from "./circuit-breaker.js";
 
 function isRetryableStatus(status: number): boolean {
   return status === 408 || status === 409 || status === 429 || status >= 500;
@@ -55,7 +56,9 @@ export function createAnthropicClient(): Anthropic {
     apiKey: env.anthropicApiKey || undefined,
     maxRetries: env.anthropicMaxRetries,
     timeout: env.anthropicTimeoutMs,
-    middleware: [logAnthropicRetries],
+    // The circuit breaker (#934) is outermost, so it sees every attempt's
+    // final outcome and can reject before the retry logger or the network.
+    middleware: [circuitBreakerMiddleware(), logAnthropicRetries],
   });
 }
 

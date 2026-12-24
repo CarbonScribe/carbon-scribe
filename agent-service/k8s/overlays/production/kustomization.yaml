@@ -1,0 +1,48 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: carbonscribe-production
+
+resources:
+  - ../../base
+
+# Autoscaling (2-6 replicas); removes the Deployment's fixed replica count.
+components:
+  - ../../components/hpa
+
+labels:
+  - includeSelectors: false
+    pairs:
+      app.kubernetes.io/instance: agent-service-production
+      environment: production
+
+# CI sets the real registry and an immutable tag (git SHA or release
+# version) at deploy time, e.g.:
+#   kustomize edit set image carbon-scribe-agent-service=<registry>/agent-service:<git-sha>
+images:
+  - name: carbon-scribe-agent-service
+    newName: registry.example.com/carbonscribe/agent-service
+    newTag: "0.0.1"
+
+patches:
+  # Spread replicas across nodes and zones so one failure can't take out
+  # every pod.
+  - target:
+      kind: Deployment
+      name: agent-service
+    patch: |-
+      - op: add
+        path: /spec/template/spec/topologySpreadConstraints
+        value:
+          - maxSkew: 1
+            topologyKey: topology.kubernetes.io/zone
+            whenUnsatisfiable: ScheduleAnyway
+            labelSelector:
+              matchLabels:
+                app.kubernetes.io/name: agent-service
+          - maxSkew: 1
+            topologyKey: kubernetes.io/hostname
+            whenUnsatisfiable: ScheduleAnyway
+            labelSelector:
+              matchLabels:
+                app.kubernetes.io/name: agent-service

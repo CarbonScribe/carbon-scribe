@@ -24,6 +24,7 @@ describe('SecurityService', () => {
   };
 
   beforeEach(async () => {
+    delete process.env.ADMIN_SECURITY_OVERRIDE_TOKEN;
     prisma = {
       ipWhitelist: {
         findMany: jest.fn(),
@@ -76,6 +77,18 @@ describe('SecurityService', () => {
       prisma.ipWhitelist.findMany.mockResolvedValue([{ cidr: '10.0.0.0/24' }]);
 
       const result = await service.isIpAllowed('company-1', '1.2.3.4');
+
+      expect(result).toBe(false);
+    });
+
+    it('does not treat the admin override token value as an allowed IP (#918)', async () => {
+      process.env.ADMIN_SECURITY_OVERRIDE_TOKEN = 'o'.repeat(40);
+      prisma.ipWhitelist.findMany.mockResolvedValue([{ cidr: '10.0.0.0/24' }]);
+
+      const result = await service.isIpAllowed(
+        'company-1',
+        process.env.ADMIN_SECURITY_OVERRIDE_TOKEN,
+      );
 
       expect(result).toBe(false);
     });

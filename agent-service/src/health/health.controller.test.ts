@@ -28,6 +28,15 @@ function readiness(status: "healthy" | "unhealthy"): ReadinessResponse {
       corporatePlatform: detail,
       projectPortal: detail,
     },
+    circuitBreaker: {
+      state: "closed",
+      enabled: true,
+      failuresInWindow: 0,
+      failureThreshold: 5,
+      windowMs: 60000,
+      openDurationMs: 30000,
+      halfOpenProbes: 1,
+    },
   };
 }
 
