@@ -36,6 +36,9 @@ pub const MAX_PAGE_LIMIT: u32 = 100;
 /// control characters or Unicode line/paragraph separators.
 pub const MAX_REASON_LEN: u32 = 256;
 
+/// Minimum delay for changing the CarbonAsset contract or the timelock itself.
+pub const MINIMUM_TIME_LOCK_DELAY: u64 = 48 * 60 * 60;
+
 // ========================================================================
 // Data Structures
 // ========================================================================
@@ -58,9 +61,26 @@ pub struct RetirementRecord {
 pub enum DataKey {
     Admin,
     CarbonAssetContract,
+    TimeLockDelay,
+    PendingContractUpdate,
+    PendingTimeLockDelayUpdate,
     EventNonce,
     RetirementLedger(u32), // token_id -> RetirementRecord
     EntityIndex(Address),  // retiring_entity -> Vec<u32>
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[contracttype]
+pub struct PendingContractUpdate {
+    pub new_contract: Address,
+    pub eta: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[contracttype]
+pub struct PendingTimeLockDelayUpdate {
+    pub new_delay: u64,
+    pub eta: u64,
 }
 
 // ========================================================================
@@ -92,6 +112,10 @@ pub enum RetirementFailureReason {
     BatchTooLarge = 9,
     BatchLengthMismatch = 10,
     InvalidReason = 11,
+    NoPendingUpdate = 12,
+    TimeLockDelayNotMet = 13,
+    InvalidTimeLockDelay = 14,
+    TimeLockTimestampOverflow = 15,
 }
 
 impl From<ContractError> for RetirementFailureReason {
@@ -108,6 +132,10 @@ impl From<ContractError> for RetirementFailureReason {
             ContractError::BatchTooLarge => Self::BatchTooLarge,
             ContractError::BatchLengthMismatch => Self::BatchLengthMismatch,
             ContractError::InvalidReason => Self::InvalidReason,
+            ContractError::NoPendingUpdate => Self::NoPendingUpdate,
+            ContractError::TimeLockDelayNotMet => Self::TimeLockDelayNotMet,
+            ContractError::InvalidTimeLockDelay => Self::InvalidTimeLockDelay,
+            ContractError::TimeLockTimestampOverflow => Self::TimeLockTimestampOverflow,
         }
     }
 }
@@ -149,6 +177,39 @@ pub struct ContractUpdatedEvent {
     pub old_contract: Address,
     pub new_contract: Address,
     pub updated_by: Address,
+}
+
+#[contractevent]
+pub struct ContractUpdateProposedEvent {
+    pub new_contract: Address,
+    pub eta: u64,
+    pub proposed_by: Address,
+}
+
+#[contractevent]
+pub struct ContractUpdateCancelledEvent {
+    pub new_contract: Address,
+    pub cancelled_by: Address,
+}
+
+#[contractevent]
+pub struct TimeLockDelayProposedEvent {
+    pub new_delay: u64,
+    pub eta: u64,
+    pub proposed_by: Address,
+}
+
+#[contractevent]
+pub struct TimeLockDelayUpdatedEvent {
+    pub old_delay: u64,
+    pub new_delay: u64,
+    pub updated_by: Address,
+}
+
+#[contractevent]
+pub struct TimeLockDelayCancelledEvent {
+    pub new_delay: u64,
+    pub cancelled_by: Address,
 }
 
 #[contractevent]
@@ -196,6 +257,9 @@ impl RetirementTracker {
         env.storage()
             .instance()
             .set(&DataKey::CarbonAssetContract, &carbon_asset_contract);
+        env.storage()
+            .instance()
+            .set(&DataKey::TimeLockDelay, &MINIMUM_TIME_LOCK_DELAY);
         env.storage().instance().set(&DataKey::EventNonce, &0u64);
 
         InitializationEvent {
@@ -595,29 +659,54 @@ impl RetirementTracker {
     // Admin Functions
     // ========================================================================
 
-    /// Update the linked CarbonAsset contract address
-    ///
-    /// # Arguments
-    /// * `new_contract` - The new CarbonAsset contract address
-    ///
-    /// # Errors
-    /// * `ContractError::NotAuthorized` - Caller is not the admin
-    pub fn update_carbon_asset_contract(
+    /// Propose a replacement CarbonAsset contract. It becomes active only
+    /// after the configured timelock has elapsed.
+    pub fn propose_carbon_asset_contract(
         env: Env,
         caller: Address,
         new_contract: Address,
     ) -> Result<(), ContractError> {
-        // Require auth for admin function
         caller.require_auth();
+        Self::verify_admin(&env, &caller)?;
 
-        let admin: Address = env
+        let delay: u64 = env
             .storage()
             .instance()
-            .get(&DataKey::Admin)
+            .get(&DataKey::TimeLockDelay)
             .ok_or(ContractError::ContractNotInitialized)?;
+        let eta = env
+            .ledger()
+            .timestamp()
+            .checked_add(delay)
+            .ok_or(ContractError::TimeLockTimestampOverflow)?;
+        env.storage().instance().set(
+            &DataKey::PendingContractUpdate,
+            &PendingContractUpdate {
+                new_contract: new_contract.clone(),
+                eta,
+            },
+        );
+        ContractUpdateProposedEvent {
+            new_contract,
+            eta,
+            proposed_by: caller,
+        }
+        .publish(&env);
+        Ok(())
+    }
 
-        if caller != admin {
-            return Err(ContractError::NotAuthorized);
+    /// Apply a pending CarbonAsset contract replacement after its ETA.
+    pub fn execute_carbon_asset_update(env: Env, caller: Address) -> Result<(), ContractError> {
+        caller.require_auth();
+        Self::verify_admin(&env, &caller)?;
+
+        let pending: PendingContractUpdate = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingContractUpdate)
+            .ok_or(ContractError::NoPendingUpdate)?;
+        if env.ledger().timestamp() < pending.eta {
+            return Err(ContractError::TimeLockDelayNotMet);
         }
 
         let old_contract: Address = env
@@ -625,19 +714,151 @@ impl RetirementTracker {
             .instance()
             .get(&DataKey::CarbonAssetContract)
             .ok_or(ContractError::ContractNotInitialized)?;
-
         env.storage()
             .instance()
-            .set(&DataKey::CarbonAssetContract, &new_contract);
+            .set(&DataKey::CarbonAssetContract, &pending.new_contract);
+        env.storage()
+            .instance()
+            .remove(&DataKey::PendingContractUpdate);
 
-        // Emit event
         ContractUpdatedEvent {
             old_contract,
-            new_contract,
+            new_contract: pending.new_contract,
             updated_by: caller,
         }
         .publish(&env);
         Ok(())
+    }
+
+    /// Cancel a pending CarbonAsset contract replacement.
+    pub fn cancel_carbon_asset_update(env: Env, caller: Address) -> Result<(), ContractError> {
+        caller.require_auth();
+        Self::verify_admin(&env, &caller)?;
+
+        let pending: PendingContractUpdate = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingContractUpdate)
+            .ok_or(ContractError::NoPendingUpdate)?;
+        env.storage()
+            .instance()
+            .remove(&DataKey::PendingContractUpdate);
+        ContractUpdateCancelledEvent {
+            new_contract: pending.new_contract,
+            cancelled_by: caller,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Propose a new timelock delay. The proposal itself is delayed by the
+    /// currently active delay and cannot set a value below the 48-hour minimum.
+    pub fn propose_time_lock_delay_update(
+        env: Env,
+        caller: Address,
+        new_delay: u64,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+        Self::verify_admin(&env, &caller)?;
+        if new_delay < MINIMUM_TIME_LOCK_DELAY {
+            return Err(ContractError::InvalidTimeLockDelay);
+        }
+
+        let current_delay: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::TimeLockDelay)
+            .ok_or(ContractError::ContractNotInitialized)?;
+        let eta = env
+            .ledger()
+            .timestamp()
+            .checked_add(current_delay)
+            .ok_or(ContractError::TimeLockTimestampOverflow)?;
+        env.storage().instance().set(
+            &DataKey::PendingTimeLockDelayUpdate,
+            &PendingTimeLockDelayUpdate { new_delay, eta },
+        );
+        TimeLockDelayProposedEvent {
+            new_delay,
+            eta,
+            proposed_by: caller,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Apply a pending timelock delay after its ETA.
+    pub fn execute_time_lock_delay_update(env: Env, caller: Address) -> Result<(), ContractError> {
+        caller.require_auth();
+        Self::verify_admin(&env, &caller)?;
+
+        let pending: PendingTimeLockDelayUpdate = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingTimeLockDelayUpdate)
+            .ok_or(ContractError::NoPendingUpdate)?;
+        if env.ledger().timestamp() < pending.eta {
+            return Err(ContractError::TimeLockDelayNotMet);
+        }
+
+        let old_delay: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::TimeLockDelay)
+            .ok_or(ContractError::ContractNotInitialized)?;
+        env.storage()
+            .instance()
+            .set(&DataKey::TimeLockDelay, &pending.new_delay);
+        env.storage()
+            .instance()
+            .remove(&DataKey::PendingTimeLockDelayUpdate);
+        TimeLockDelayUpdatedEvent {
+            old_delay,
+            new_delay: pending.new_delay,
+            updated_by: caller,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Cancel a pending timelock delay change.
+    pub fn cancel_time_lock_delay_update(env: Env, caller: Address) -> Result<(), ContractError> {
+        caller.require_auth();
+        Self::verify_admin(&env, &caller)?;
+
+        let pending: PendingTimeLockDelayUpdate = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingTimeLockDelayUpdate)
+            .ok_or(ContractError::NoPendingUpdate)?;
+        env.storage()
+            .instance()
+            .remove(&DataKey::PendingTimeLockDelayUpdate);
+        TimeLockDelayCancelledEvent {
+            new_delay: pending.new_delay,
+            cancelled_by: caller,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Get the active timelock delay in seconds.
+    pub fn get_time_lock_delay(env: Env) -> Option<u64> {
+        env.storage().instance().get(&DataKey::TimeLockDelay)
+    }
+
+    /// Get the pending CarbonAsset contract replacement, if any.
+    pub fn get_pending_carbon_update(env: Env) -> Option<PendingContractUpdate> {
+        env.storage()
+            .instance()
+            .get(&DataKey::PendingContractUpdate)
+    }
+
+    /// Get the pending timelock delay change, if any.
+    pub fn get_pending_delay_update(env: Env) -> Option<PendingTimeLockDelayUpdate> {
+        env.storage()
+            .instance()
+            .get(&DataKey::PendingTimeLockDelayUpdate)
     }
 
     /// Get the current admin address
@@ -648,6 +869,18 @@ impl RetirementTracker {
     /// Get the current CarbonAsset contract address
     pub fn get_carbon_asset_contract(env: Env) -> Option<Address> {
         env.storage().instance().get(&DataKey::CarbonAssetContract)
+    }
+
+    fn verify_admin(env: &Env, caller: &Address) -> Result<(), ContractError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(ContractError::ContractNotInitialized)?;
+        if caller != &admin {
+            return Err(ContractError::NotAuthorized);
+        }
+        Ok(())
     }
 
     /// Validate optional retirement `reason` in O(min(len, MAX_REASON_LEN))
@@ -703,10 +936,11 @@ impl RetirementTracker {
 mod test {
     use super::{
         ContractError, RetirementFailureReason, RetirementTracker, RetirementTrackerClient,
-        MAX_BATCH_SIZE, MAX_PAGE_LIMIT, MAX_REASON_LEN,
+        MAX_BATCH_SIZE, MAX_PAGE_LIMIT, MAX_REASON_LEN, MINIMUM_TIME_LOCK_DELAY,
     };
     use soroban_sdk::testutils::Address as _;
     use soroban_sdk::testutils::Events as _;
+    use soroban_sdk::testutils::Ledger as _;
     use soroban_sdk::{
         contract, contractimpl, Address, BytesN, Env, String, Symbol, TryFromVal, Vec,
     };
@@ -799,6 +1033,151 @@ mod test {
             }
         }
         failures
+    }
+
+    fn has_event(env: &Env, name: &str) -> bool {
+        let expected = Symbol::new(env, name);
+        let events = env.events().all();
+        for i in 0..events.len() {
+            let (_, topics, _) = events.get(i).unwrap();
+            if topics
+                .get(0)
+                .is_some_and(|topic| Symbol::try_from_val(env, &topic) == Ok(expected.clone()))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn carbon_asset_contract_update_is_time_locked_and_emits_events() {
+        let (env, client, _, asset_contract) = setup_with_asset_contract();
+        env.ledger().set_timestamp(1_000);
+        let admin = client.get_admin().unwrap();
+        let new_contract = Address::generate(&env);
+
+        client.propose_carbon_asset_contract(&admin, &new_contract);
+        assert!(has_event(&env, "contract_update_proposed_event"));
+        assert_ne!(
+            client.get_carbon_asset_contract(),
+            Some(new_contract.clone())
+        );
+
+        let pending = client.get_pending_carbon_update().unwrap();
+        assert_eq!(pending.new_contract, new_contract);
+        assert_eq!(pending.eta, 1_000 + MINIMUM_TIME_LOCK_DELAY);
+
+        let early_result = client.try_execute_carbon_asset_update(&admin);
+        assert!(matches!(
+            early_result,
+            Err(Ok(ContractError::TimeLockDelayNotMet))
+        ));
+        assert_eq!(client.get_carbon_asset_contract(), Some(asset_contract));
+
+        env.ledger().set_timestamp(pending.eta);
+        client.execute_carbon_asset_update(&admin);
+        assert!(has_event(&env, "contract_updated_event"));
+        assert_eq!(
+            client.get_carbon_asset_contract(),
+            Some(pending.new_contract)
+        );
+        assert!(client.get_pending_carbon_update().is_none());
+    }
+
+    #[test]
+    fn carbon_asset_contract_update_can_be_cancelled_and_emits_event() {
+        let (env, client, _, _) = setup_with_asset_contract();
+        let admin = client.get_admin().unwrap();
+        let new_contract = Address::generate(&env);
+
+        client.propose_carbon_asset_contract(&admin, &new_contract);
+        client.cancel_carbon_asset_update(&admin);
+
+        assert!(has_event(&env, "contract_update_cancelled_event"));
+        assert!(client.get_pending_carbon_update().is_none());
+        assert_ne!(client.get_carbon_asset_contract(), Some(new_contract));
+    }
+
+    #[test]
+    fn non_admin_cannot_manage_contract_or_delay_updates() {
+        let (env, client, _, _) = setup_with_asset_contract();
+        let non_admin = Address::generate(&env);
+        let new_contract = Address::generate(&env);
+
+        assert!(matches!(
+            client.try_propose_carbon_asset_contract(&non_admin, &new_contract),
+            Err(Ok(ContractError::NotAuthorized))
+        ));
+        assert!(matches!(
+            client.try_execute_carbon_asset_update(&non_admin),
+            Err(Ok(ContractError::NotAuthorized))
+        ));
+        assert!(matches!(
+            client.try_cancel_carbon_asset_update(&non_admin),
+            Err(Ok(ContractError::NotAuthorized))
+        ));
+        assert!(matches!(
+            client.try_propose_time_lock_delay_update(&non_admin, &MINIMUM_TIME_LOCK_DELAY),
+            Err(Ok(ContractError::NotAuthorized))
+        ));
+        assert!(matches!(
+            client.try_execute_time_lock_delay_update(&non_admin),
+            Err(Ok(ContractError::NotAuthorized))
+        ));
+        assert!(matches!(
+            client.try_cancel_time_lock_delay_update(&non_admin),
+            Err(Ok(ContractError::NotAuthorized))
+        ));
+
+        assert!(client.get_pending_carbon_update().is_none());
+        assert!(client.get_pending_delay_update().is_none());
+    }
+
+    #[test]
+    fn timelock_delay_changes_are_delayed_and_cancellable() {
+        let (env, client, _, _) = setup_with_asset_contract();
+        env.ledger().set_timestamp(2_000);
+        let admin = client.get_admin().unwrap();
+        let longer_delay = MINIMUM_TIME_LOCK_DELAY + 10;
+
+        let too_short =
+            client.try_propose_time_lock_delay_update(&admin, &(MINIMUM_TIME_LOCK_DELAY - 1));
+        assert!(matches!(
+            too_short,
+            Err(Ok(ContractError::InvalidTimeLockDelay))
+        ));
+
+        client.propose_time_lock_delay_update(&admin, &longer_delay);
+        assert!(has_event(&env, "time_lock_delay_proposed_event"));
+        let increase = client.get_pending_delay_update().unwrap();
+        assert_eq!(increase.eta, 2_000 + MINIMUM_TIME_LOCK_DELAY);
+        env.ledger().set_timestamp(increase.eta);
+
+        client.execute_time_lock_delay_update(&admin);
+        assert!(has_event(&env, "time_lock_delay_updated_event"));
+        assert_eq!(client.get_time_lock_delay(), Some(longer_delay));
+
+        client.propose_time_lock_delay_update(&admin, &MINIMUM_TIME_LOCK_DELAY);
+        assert!(has_event(&env, "time_lock_delay_proposed_event"));
+        let reduction = client.get_pending_delay_update().unwrap();
+        assert_eq!(reduction.eta, increase.eta + longer_delay);
+        assert_eq!(client.get_time_lock_delay(), Some(longer_delay));
+
+        let early_result = client.try_execute_time_lock_delay_update(&admin);
+        assert!(matches!(
+            early_result,
+            Err(Ok(ContractError::TimeLockDelayNotMet))
+        ));
+        env.ledger().set_timestamp(reduction.eta);
+        client.execute_time_lock_delay_update(&admin);
+        assert!(has_event(&env, "time_lock_delay_updated_event"));
+        assert_eq!(client.get_time_lock_delay(), Some(MINIMUM_TIME_LOCK_DELAY));
+
+        client.propose_time_lock_delay_update(&admin, &longer_delay);
+        client.cancel_time_lock_delay_update(&admin);
+        assert!(has_event(&env, "time_lock_delay_cancelled_event"));
+        assert!(client.get_pending_delay_update().is_none());
     }
 
     #[test]
