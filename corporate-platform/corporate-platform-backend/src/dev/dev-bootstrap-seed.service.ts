@@ -12,6 +12,16 @@ export class DevBootstrapSeedService implements OnApplicationBootstrap {
     if (!this.shouldSeed()) {
       return;
     }
+    if (!this.isDatabaseLocal() && !this.hasNonLocalDatabaseOverride()) {
+      this.logger.error(
+        'DEV seed refused: DATABASE_URL does not point to a local database. Set DEV_SEED_ALLOW_NON_LOCAL_DATABASE=true only for an explicitly approved database.',
+      );
+      return;
+    }
+
+    this.logger.warn(
+      `DEV BOOTSTRAP SEED ENABLED: a development admin account (${process.env.DEV_SEED_EMAIL || 'admin@acme.com'}) may exist with configured/known dev credentials.`,
+    );
 
     const seedEmail = process.env.DEV_SEED_EMAIL || 'admin@acme.com';
     const seedPassword = process.env.DEV_SEED_PASSWORD || 'Demo123!';
@@ -21,7 +31,7 @@ export class DevBootstrapSeedService implements OnApplicationBootstrap {
     const seedCompanyId = process.env.DEV_SEED_COMPANY_ID || 'seed-dev-company';
     const seedCompanyName = process.env.DEV_SEED_COMPANY_NAME || 'Acme Corp';
     const resetPassword =
-      (process.env.DEV_SEED_RESET_PASSWORD || 'true').toLowerCase() !== 'false';
+      (process.env.DEV_SEED_RESET_PASSWORD || 'false').toLowerCase() === 'true';
 
     try {
       const company = await this.prisma.company.upsert({
@@ -83,10 +93,43 @@ export class DevBootstrapSeedService implements OnApplicationBootstrap {
   }
 
   private shouldSeed(): boolean {
-    if (process.env.NODE_ENV === 'production') {
+    const environment = process.env.NODE_ENV;
+    const enabled =
+      (process.env.DEV_SEED_ENABLED || '').toLowerCase() === 'true';
+    return enabled && (environment === 'development' || environment === 'test');
+  }
+
+  private hasNonLocalDatabaseOverride(): boolean {
+    return (
+      (process.env.DEV_SEED_ALLOW_NON_LOCAL_DATABASE || '').toLowerCase() ===
+      'true'
+    );
+  }
+
+  private isDatabaseLocal(): boolean {
+    const databaseUrl = process.env.DATABASE_URL;
+    if (!databaseUrl) {
       return false;
     }
 
-    return (process.env.DEV_SEED_ENABLED || 'true').toLowerCase() !== 'false';
+    try {
+      const hostname = new URL(databaseUrl).hostname.toLowerCase();
+      const localHosts = new Set([
+        'localhost',
+        '127.0.0.1',
+        '::1',
+        '[::1]',
+        'host.docker.internal',
+        'db',
+        'postgres',
+      ]);
+      return (
+        localHosts.has(hostname) ||
+        hostname.endsWith('.localhost') ||
+        hostname.startsWith('127.')
+      );
+    } catch {
+      return false;
+    }
   }
 }
