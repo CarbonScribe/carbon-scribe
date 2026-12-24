@@ -6,6 +6,19 @@ import { ConfigService } from '../config/config.service';
 
 describe('TenantService', () => {
   let service: TenantService;
+  let prisma: {
+    auditLog: {
+      create: jest.Mock;
+      deleteMany: jest.Mock;
+    };
+  };
+
+  const mockPrisma = () => ({
+    auditLog: {
+      create: jest.fn().mockResolvedValue({}),
+      deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+    },
+  });
 
   beforeEach(() => {
     process.env.JWT_SECRET = 'tenant-test-secret';
@@ -14,7 +27,8 @@ describe('TenantService', () => {
         .fn()
         .mockReturnValue({ jwtSecret: process.env.JWT_SECRET }),
     } as unknown as ConfigService;
-    service = new TenantService(configService);
+    prisma = mockPrisma();
+    service = new TenantService(configService, prisma as any);
     process.env.TENANT_BASE_DOMAIN = 'platform.com';
     delete process.env.TENANT_SYSTEM_BYPASS_TOKEN;
   });
@@ -155,10 +169,14 @@ describe('TenantService', () => {
     );
   });
 
-  it('allows system bypass with configured token', () => {
+  it('allows system bypass with configured token and audits the use', async () => {
     process.env.TENANT_SYSTEM_BYPASS_TOKEN = 'tenant-bypass-secret';
     const request = buildRequest({
-      headers: { 'x-tenant-bypass-token': 'tenant-bypass-secret' },
+      ip: '203.0.113.55',
+      headers: {
+        'x-tenant-bypass-token': 'tenant-bypass-secret',
+        'user-agent': 'ops-script/1.0',
+      },
     } as Partial<Request>);
 
     const resolution = service.resolveTenantFromRequest(request);
@@ -168,6 +186,49 @@ describe('TenantService', () => {
         bypassIsolation: true,
         companyId: '*',
       }),
+    );
+
+    // The audit write is fire-and-forget; flush microtasks before asserting.
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(prisma.auditLog.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          eventType: 'tenant.bypass.used',
+          userId: 'system:tenant-bypass',
+          ipAddress: '203.0.113.55',
+          resource: '/api/v1/secure',
+          method: 'GET',
+          status: 'success',
+          details: expect.objectContaining({
+            tokenId: 'tenant-system-bypass#0',
+          }),
+        }),
+      }),
+    );
+  });
+
+  it('rejects an incorrect tenant bypass token', () => {
+    process.env.TENANT_SYSTEM_BYPASS_TOKEN = 'tenant-bypass-secret';
+    const request = buildRequest({
+      headers: { 'x-tenant-bypass-token': 'wrong-token' },
+    } as Partial<Request>);
+
+    expect(() => service.resolveTenantFromRequest(request)).toThrow(
+      UnauthorizedException,
+    );
+    expect(prisma.auditLog.create).not.toHaveBeenCalled();
+  });
+
+  it('accepts any token in a comma-separated rotation list', () => {
+    process.env.TENANT_SYSTEM_BYPASS_TOKEN =
+      'old-token-value-that-is-long-enough,tenant-bypass-secret';
+    const request = buildRequest({
+      headers: { 'x-tenant-bypass-token': 'tenant-bypass-secret' },
+    } as Partial<Request>);
+
+    const resolution = service.resolveTenantFromRequest(request);
+    expect(resolution.tenant).toEqual(
+      expect.objectContaining({ source: 'system', bypassIsolation: true }),
     );
   });
 
@@ -182,7 +243,7 @@ describe('TenantService', () => {
     const unconfiguredConfigService = {
       getAuthConfig: jest.fn().mockReturnValue({ jwtSecret: '' }),
     } as unknown as ConfigService;
-    const unconfiguredService = new TenantService(unconfiguredConfigService);
+    const unconfiguredService = new TenantService(unconfiguredConfigService, mockPrisma() as any);
 
     const token = sign(
       {
@@ -206,7 +267,7 @@ describe('TenantService', () => {
     const unconfiguredConfigService = {
       getAuthConfig: jest.fn().mockReturnValue({ jwtSecret: undefined }),
     } as unknown as ConfigService;
-    const unconfiguredService = new TenantService(unconfiguredConfigService);
+    const unconfiguredService = new TenantService(unconfiguredConfigService, mockPrisma() as any);
 
     const token = sign(
       {
