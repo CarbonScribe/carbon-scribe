@@ -26,6 +26,7 @@ pub enum Error {
     DuplicateMethodologyIdentity = 16,
     // ipfs_cid format validation (issue #688)
     InvalidIpfsCid = 17,
+    MethodologyRevoked = 18,
 }
 
 #[contracttype]
@@ -37,6 +38,22 @@ pub struct MethodologyMeta {
     pub registry_link: String,
     pub issuing_authority: Address,
     pub ipfs_cid: Option<String>,
+}
+
+#[contracttype]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum MethodologyStatus {
+    Active,
+    Suspended,
+    Revoked,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MethodologyStatusRecord {
+    pub status: MethodologyStatus,
+    pub reason: Option<String>,
+    pub changed_at: u64,
 }
 
 #[contracttype]
@@ -64,6 +81,7 @@ pub enum DataKey {
     NextTokenId,
     Authorities,
     Methodology(u32),
+    Status(u32),
     Owner(u32),
     Approved(u32),
     DelayPeriod,
@@ -321,6 +339,14 @@ impl MethodologyLibrary {
         let token_id: u32 = env.storage().persistent().get(&DataKey::NextTokenId).ok_or(Error::NotInitialized)?;
 
         env.storage().persistent().set(&DataKey::Methodology(token_id), &meta);
+        env.storage().persistent().set(
+            &DataKey::Status(token_id),
+            &MethodologyStatusRecord {
+                status: MethodologyStatus::Active,
+                reason: None,
+                changed_at: env.ledger().timestamp(),
+            },
+        );
         env.storage().persistent().set(&DataKey::Owner(token_id), &owner);
         env.storage().persistent().set(&identity_key, &token_id);
         env.storage().persistent().set(&DataKey::NextTokenId, &(token_id + 1));
@@ -450,6 +476,15 @@ impl MethodologyLibrary {
     pub fn is_valid_methodology(env: Env, token_id: u32) -> bool {
         let meta_res = Self::get_methodology_meta(env.clone(), token_id);
         if let Ok(meta) = meta_res {
+            let status = env
+                .storage()
+                .persistent()
+                .get::<DataKey, MethodologyStatusRecord>(&DataKey::Status(token_id))
+                .map(|record| record.status)
+                .unwrap_or(MethodologyStatus::Active);
+            if status != MethodologyStatus::Active {
+                return false;
+            }
             let authorities: Vec<Address> = env
                 .storage()
                 .persistent()
@@ -459,6 +494,135 @@ impl MethodologyLibrary {
         } else {
             false
         }
+    }
+
+    pub fn get_methodology_status(
+        env: Env,
+        token_id: u32,
+    ) -> Result<(MethodologyStatus, Option<String>, u64), Error> {
+        Self::get_methodology_meta(env.clone(), token_id)?;
+        let record = env
+            .storage()
+            .persistent()
+            .get::<DataKey, MethodologyStatusRecord>(&DataKey::Status(token_id))
+            .unwrap_or(MethodologyStatusRecord {
+                status: MethodologyStatus::Active,
+                reason: None,
+                changed_at: 0,
+            });
+        Ok((record.status, record.reason, record.changed_at))
+    }
+
+    fn authorize_status_change(env: &Env, caller: &Address, token_id: u32) -> Result<(), Error> {
+        caller.require_auth();
+        let meta = Self::get_methodology_meta(env.clone(), token_id)?;
+        let admin: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Admin)
+            .ok_or(Error::NotInitialized)?;
+        if caller != &admin && caller != &meta.issuing_authority {
+            return Err(Error::Unauthorized);
+        }
+        Ok(())
+    }
+
+    pub fn suspend_methodology(
+        env: Env,
+        caller: Address,
+        token_id: u32,
+        reason: String,
+    ) -> Result<(), Error> {
+        Self::authorize_status_change(&env, &caller, token_id)?;
+        let record = env
+            .storage()
+            .persistent()
+            .get::<DataKey, MethodologyStatusRecord>(&DataKey::Status(token_id))
+            .unwrap_or(MethodologyStatusRecord {
+                status: MethodologyStatus::Active,
+                reason: None,
+                changed_at: 0,
+            });
+        if record.status == MethodologyStatus::Revoked {
+            return Err(Error::MethodologyRevoked);
+        }
+        let changed_at = env.ledger().timestamp();
+        env.storage().persistent().set(
+            &DataKey::Status(token_id),
+            &MethodologyStatusRecord {
+                status: MethodologyStatus::Suspended,
+                reason: Some(reason.clone()),
+                changed_at,
+            },
+        );
+        env.events()
+            .publish((symbol_short!("meth_susp"), token_id), (caller, reason, changed_at));
+        Ok(())
+    }
+
+    pub fn reinstate_methodology(
+        env: Env,
+        caller: Address,
+        token_id: u32,
+    ) -> Result<(), Error> {
+        Self::authorize_status_change(&env, &caller, token_id)?;
+        let record = env
+            .storage()
+            .persistent()
+            .get::<DataKey, MethodologyStatusRecord>(&DataKey::Status(token_id))
+            .unwrap_or(MethodologyStatusRecord {
+                status: MethodologyStatus::Active,
+                reason: None,
+                changed_at: 0,
+            });
+        if record.status == MethodologyStatus::Revoked {
+            return Err(Error::MethodologyRevoked);
+        }
+        let changed_at = env.ledger().timestamp();
+        env.storage().persistent().set(
+            &DataKey::Status(token_id),
+            &MethodologyStatusRecord {
+                status: MethodologyStatus::Active,
+                reason: None,
+                changed_at,
+            },
+        );
+        env.events()
+            .publish((symbol_short!("meth_rein"), token_id), (caller, record.reason, changed_at));
+        Ok(())
+    }
+
+    pub fn revoke_methodology(
+        env: Env,
+        caller: Address,
+        token_id: u32,
+        reason: String,
+    ) -> Result<(), Error> {
+        Self::authorize_status_change(&env, &caller, token_id)?;
+        let record = env
+            .storage()
+            .persistent()
+            .get::<DataKey, MethodologyStatusRecord>(&DataKey::Status(token_id))
+            .unwrap_or(MethodologyStatusRecord {
+                status: MethodologyStatus::Active,
+                reason: None,
+                changed_at: 0,
+            });
+        if record.status == MethodologyStatus::Revoked {
+            return Err(Error::MethodologyRevoked);
+        }
+        let changed_at = env.ledger().timestamp();
+        env.storage().persistent().set(
+            &DataKey::Status(token_id),
+            &MethodologyStatusRecord {
+                status: MethodologyStatus::Revoked,
+                reason: Some(reason.clone()),
+                changed_at,
+            },
+        );
+        env.events()
+            .publish((symbol_short!("meth_revk"), token_id), (caller, reason, changed_at));
+        Ok(())
     }
 
     pub fn add_authority(env: Env, admin_caller: Address, authority: Address) -> Result<(), Error> {
@@ -2225,6 +2389,83 @@ mod test {
         assert_eq!(
             client.try_propose_remove_authority(&admin, &authority),
             Err(Ok(Error::NotAuthorizedAuthority))
+        );
+    }
+
+    #[test]
+    fn test_methodology_status_lifecycle_and_authorization() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let admin = Address::generate(&env);
+        let authority = Address::generate(&env);
+        let unauthorized = Address::generate(&env);
+        let owner = Address::generate(&env);
+
+        let contract_id = env.register(MethodologyLibrary, ());
+        let client = MethodologyLibraryClient::new(&env, &contract_id);
+        client.initialize(
+            &admin,
+            &String::from_str(&env, "Carbon methodology"),
+            &String::from_str(&env, "CSC-METH"),
+            &7u64,
+        );
+        client.add_authority(&admin, &authority);
+
+        let meta_a = MethodologyMeta {
+            name: String::from_str(&env, "Methodology A"),
+            version: String::from_str(&env, "1.0.0"),
+            registry: String::from_str(&env, "VERRA"),
+            registry_link: String::from_str(&env, "https://verra.org"),
+            issuing_authority: authority.clone(),
+            ipfs_cid: None,
+        };
+        let meta_b = MethodologyMeta {
+            name: String::from_str(&env, "Methodology B"),
+            version: String::from_str(&env, "1.0.0"),
+            registry: String::from_str(&env, "VERRA"),
+            registry_link: String::from_str(&env, "https://verra.org"),
+            issuing_authority: authority.clone(),
+            ipfs_cid: None,
+        };
+        let token_a = client.mint_methodology(&authority, &owner, &meta_a);
+        let token_b = client.mint_methodology(&authority, &owner, &meta_b);
+
+        let (status, reason, _) = client.get_methodology_status(&token_a);
+        assert_eq!(status, MethodologyStatus::Active);
+        assert_eq!(reason, None);
+        assert!(client.is_valid_methodology(&token_a));
+
+        assert_eq!(
+            client.try_suspend_methodology(
+                &unauthorized,
+                &token_a,
+                &String::from_str(&env, "review"),
+            ),
+            Err(Ok(Error::Unauthorized))
+        );
+        client.suspend_methodology(
+            &authority,
+            &token_a,
+            &String::from_str(&env, "under review"),
+        );
+        assert!(!client.is_valid_methodology(&token_a));
+        assert!(client.is_valid_methodology(&token_b));
+        assert_eq!(client.get_methodology_status(&token_a).0, MethodologyStatus::Suspended);
+
+        client.reinstate_methodology(&authority, &token_a);
+        assert!(client.is_valid_methodology(&token_a));
+
+        client.revoke_methodology(
+            &admin,
+            &token_a,
+            &String::from_str(&env, "invalid methodology"),
+        );
+        assert!(!client.is_valid_methodology(&token_a));
+        assert_eq!(client.get_methodology_status(&token_a).0, MethodologyStatus::Revoked);
+        assert_eq!(
+            client.try_reinstate_methodology(&authority, &token_a),
+            Err(Ok(Error::MethodologyRevoked))
         );
     }
 }
