@@ -187,6 +187,16 @@ export class ConfigService {
   }
 
   private buildConfig(): AllConfig {
+    if (
+      (process.env.DEV_SEED_ENABLED || '').toLowerCase() === 'true' &&
+      process.env.NODE_ENV !== 'development' &&
+      process.env.NODE_ENV !== 'test'
+    ) {
+      throw new Error(
+        'DEV_SEED_ENABLED=true is only allowed when NODE_ENV is development or test',
+      );
+    }
+
     const { value, error } = configSchema.validate(process.env, {
       abortEarly: false,
       allowUnknown: true,

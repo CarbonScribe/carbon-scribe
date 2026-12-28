@@ -1,3 +1,7 @@
+import * as dotenv from 'dotenv';
+
+dotenv.config();
+
 import { MiddlewareConsumer, Module, NestModule } from '@nestjs/common';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
@@ -36,13 +40,18 @@ import { TeamCollaborationModule } from './team-collaboration/team-collaboration
 import { CbamModule } from './cbam/cbam.module';
 import { SbtiModule } from './sbti/sbti.module';
 import { HealthModule } from './health/health.module';
-import { DevBootstrapSeedService } from './dev/dev-bootstrap-seed.service';
+import { DevBootstrapModule } from './dev/dev-bootstrap.module';
 import { RateLimitModule } from './rate-limit/rate-limit.module';
 import { IdempotencyModule } from './shared/idempotency/idempotency.module';
 import { APP_FILTER, APP_INTERCEPTOR } from '@nestjs/core';
 import { HttpExceptionFilter } from './shared/filters/http-exception.filter';
 import { ExceptionMappingInterceptor } from './shared/interceptors/exception-mapping.interceptor';
 import { RequestTimeoutInterceptor } from './shared/interceptors/request-timeout.interceptor';
+
+const devBootstrapModules =
+  process.env.NODE_ENV === 'development' || process.env.NODE_ENV === 'test'
+    ? [DevBootstrapModule]
+    : [];
 
 @Module({
   imports: [
@@ -81,11 +90,11 @@ import { RequestTimeoutInterceptor } from './shared/interceptors/request-timeout
     HealthModule,
     RateLimitModule,
     IdempotencyModule,
+    ...devBootstrapModules,
   ],
   controllers: [AppController],
   providers: [
     AppService,
-    DevBootstrapSeedService,
     // Global exception filter registration
     {
       provide: APP_FILTER,
