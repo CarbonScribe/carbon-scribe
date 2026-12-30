@@ -23,4 +23,6 @@ pub enum Error {
     InvalidProjectId = 17,
     BatchTooLarge = 18,
     InvalidDocumentType = 19,
+    /// Same CID already exists in this project's document history (#929).
+    DuplicateCid = 20,
 }

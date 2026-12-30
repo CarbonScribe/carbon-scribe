@@ -162,10 +162,15 @@ impl AuditTrailContract {
             .instance()
             .get(&DataKey::AuthorizedEmitters)
             .ok_or(AuditTrailError::NotInitialized)?;
+        if emitters.get(emitter.clone()).unwrap_or(false) {
+            return Err(AuditTrailError::NoStateChange);
+        }
         emitters.set(emitter.clone(), true);
         env.storage()
             .instance()
             .set(&DataKey::AuthorizedEmitters, &emitters);
+        Self::record_emitter_history(&env, &emitter, true);
+        events::emit_emitter_authorized(&env, emitter, admin);
         Self::extend_instance_ttl(&env);
         Ok(())
     }
@@ -184,12 +189,47 @@ impl AuditTrailContract {
             .instance()
             .get(&DataKey::AuthorizedEmitters)
             .ok_or(AuditTrailError::NotInitialized)?;
+        if !emitters.get(emitter.clone()).unwrap_or(false) {
+            return Err(AuditTrailError::NoStateChange);
+        }
         emitters.set(emitter.clone(), false);
         env.storage()
             .instance()
             .set(&DataKey::AuthorizedEmitters, &emitters);
+        Self::record_emitter_history(&env, &emitter, false);
+        events::emit_emitter_revoked(&env, emitter, admin);
         Self::extend_instance_ttl(&env);
         Ok(())
+    }
+
+    /// Append-only history of authorization changes for `emitter` (#928).
+    pub fn get_emitter_history(
+        env: Env,
+        emitter: Address,
+    ) -> Result<Vec<(bool, u64)>, AuditTrailError> {
+        Ok(env
+            .storage()
+            .persistent()
+            .get(&DataKey::EmitterHistory(emitter))
+            .unwrap_or_else(|| Vec::new(&env)))
+    }
+
+    fn record_emitter_history(env: &Env, emitter: &Address, authorized: bool) {
+        let key = DataKey::EmitterHistory(emitter.clone());
+        let mut hist: Vec<(bool, u64)> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(env));
+        // Bound history to avoid unbounded rent growth
+        if hist.len() >= 100 {
+            hist.remove(0);
+        }
+        hist.push_back((authorized, env.ledger().timestamp()));
+        env.storage().persistent().set(&key, &hist);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, 100_000, 500_000);
     }
 
     /// Return whether `emitter` is currently on the authorized-emitters

@@ -40,12 +40,35 @@ pub enum Event {
 }
 
 #[contracttype]
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct RevocationRecord {
+    pub revoked_at: u64,
+    pub revoked_by: Address,
+    pub reason: String,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttributeHistoryEntry {
+    pub tag_id: String,
+    pub attached_at: u64,
+    pub revoked_at: Option<u64>,
+    pub revoked_by: Option<Address>,
+    pub reason: Option<String>,
+}
+
+#[contracttype]
 pub enum DataKey {
     Admin,                // Address
     Issuer(Address),      // bool
     Attribute(String),    // TaxAttributeTag
     TokenAttributes(u32), // Vec<String> (list of tag_ids)
     AllIssuers,           // Vec<Address>
+    /// Permanent revocation of (token_id, tag_id) — never overwritten (#927).
+    Revocation(u32, String),
+    /// Ordered history of tag_ids that were ever attached to a token.
+    AttributeHistory(u32),
 }
 
 #[contract]
@@ -184,6 +207,14 @@ impl TaxAttributeContract {
             return Err(ContractError::InvalidValidityWindow);
         }
 
+        // Permanently revoked (token, tag) pairs cannot be re-attached (#927).
+        if env.storage().persistent().has(&DataKey::Revocation(
+            token_id,
+            definition.tag_id.clone(),
+        )) {
+            return Err(ContractError::AttributeRevoked);
+        }
+
         // Verify tag_id uniqueness
         if env
             .storage()
@@ -220,6 +251,19 @@ impl TaxAttributeContract {
         env.storage()
             .persistent()
             .set(&DataKey::TokenAttributes(token_id), &attached_tags);
+
+        // Track attachment in permanent history
+        let mut hist: Vec<String> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::AttributeHistory(token_id))
+            .unwrap_or_else(|| Vec::new(&env));
+        if !hist.contains(&definition.tag_id) {
+            hist.push_back(definition.tag_id.clone());
+            let hkey = DataKey::AttributeHistory(token_id);
+            env.storage().persistent().set(&hkey, &hist);
+            env.storage().persistent().extend_ttl(&hkey, 100_000, 500_000);
+        }
 
         events::emit_attribute_attached_event(
             &env,
@@ -271,6 +315,17 @@ impl TaxAttributeContract {
 
         let index = attached_tags.first_index_of(&tag_id);
         if let Some(i) = index {
+            let rkey = DataKey::Revocation(token_id, tag_id.clone());
+            if !env.storage().persistent().has(&rkey) {
+                let record = RevocationRecord {
+                    revoked_at: env.ledger().timestamp(),
+                    revoked_by: caller.clone(),
+                    reason: reason.clone(),
+                };
+                env.storage().persistent().set(&rkey, &record);
+                // TTL: outlive typical attribute lifetime
+                env.storage().persistent().extend_ttl(&rkey, 100_000, 500_000);
+            }
             attached_tags.remove(i);
             env.storage()
                 .persistent()
@@ -280,6 +335,47 @@ impl TaxAttributeContract {
         } else {
             Err(ContractError::AttributeNotAttached)
         }
+    }
+
+    pub fn get_revocation(
+        env: Env,
+        token_id: u32,
+        tag_id: String,
+    ) -> Result<RevocationRecord, ContractError> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Revocation(token_id, tag_id))
+            .ok_or(ContractError::AttributeNotFound)
+    }
+
+    /// Attached and revoked entries for a token (#927).
+    pub fn get_attribute_history(env: Env, token_id: u32) -> Vec<AttributeHistoryEntry> {
+        let tag_ids: Vec<String> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::AttributeHistory(token_id))
+            .unwrap_or_else(|| Vec::new(&env));
+        let mut out: Vec<AttributeHistoryEntry> = Vec::new(&env);
+        for tag_id in tag_ids.iter() {
+            let attached_at = env
+                .storage()
+                .persistent()
+                .get::<DataKey, TaxAttributeTag>(&DataKey::Attribute(tag_id.clone()))
+                .map(|a| a.attached_at)
+                .unwrap_or(0);
+            let rev = env
+                .storage()
+                .persistent()
+                .get::<DataKey, RevocationRecord>(&DataKey::Revocation(token_id, tag_id.clone()));
+            out.push_back(AttributeHistoryEntry {
+                tag_id: tag_id.clone(),
+                attached_at,
+                revoked_at: rev.as_ref().map(|r| r.revoked_at),
+                revoked_by: rev.as_ref().map(|r| r.revoked_by.clone()),
+                reason: rev.as_ref().map(|r| r.reason.clone()),
+            });
+        }
+        out
     }
 
     pub fn get_attributes_for_token(env: Env, token_id: u32) -> Vec<TaxAttributeTag> {

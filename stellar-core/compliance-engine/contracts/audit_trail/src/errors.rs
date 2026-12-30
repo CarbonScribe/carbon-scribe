@@ -20,4 +20,6 @@ pub enum AuditTrailError {
     EventNonceExhausted = 6,
     /// event_type is not one of the canonical audit event types.
     UnknownEventType = 7,
+    /// Authorization state already matches the requested value.
+    NoStateChange = 50,
 }

@@ -14,6 +14,8 @@ pub enum StorageKey {
     Admin,
     ProjectOwner(String),
     DocumentHistory(String),
+    /// project_id + normalized cid -> version_index (#929).
+    ProjectCid(String, String),
     AncorerProjects(Address),
     /// Whether strict monotonic timestamp enforcement is enabled
     MonotonicEnforcement,

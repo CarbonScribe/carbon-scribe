@@ -1378,3 +1378,9 @@ fn test_validate_address_accepts_account() {
     let result = validate_address(&account);
     assert_eq!(result, Ok(()));
 }
+
+
+#[test]
+fn duplicate_cid_error_code_is_stable() {
+    assert_eq!(Error::DuplicateCid as u32, 20);
+}
