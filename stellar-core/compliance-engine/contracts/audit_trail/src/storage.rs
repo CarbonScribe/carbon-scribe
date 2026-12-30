@@ -13,6 +13,8 @@ pub enum DataKey {
     /// Map of Address → bool indicating which contracts may record events
     /// (instance storage).
     AuthorizedEmitters,
+    /// Append-only authorization history for an emitter: Vec<(authorized, timestamp)>.
+    EmitterHistory(Address),
     /// Individual audit event keyed by its unique 32-byte event ID (persistent
     /// storage).
     Events(BytesN<32>),

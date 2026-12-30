@@ -14,8 +14,8 @@ use soroban_sdk::{contract, contractimpl, Address, Env, String, Vec};
 use storage::extend_instance_ttl;
 use types::{CompactionConfig, DocumentRecord, Error, PaginatedProjects};
 use validation::{
-    normalize_project_id, validate_address, validate_document_type, validate_ipfs_cid,
-    validate_project_id,
+    normalize_ipfs_cid, normalize_project_id, validate_address, validate_document_type,
+    validate_ipfs_cid, validate_project_id,
 };
 
 /// Maximum documents accepted in one `anchor_document_batch` call.
@@ -221,6 +221,16 @@ impl ProjectRegistry {
 
         // Validate IPFS CID format
         validate_ipfs_cid(&ipfs_cid)?;
+        let normalized_cid = normalize_ipfs_cid(&env, &ipfs_cid);
+
+        // Reject duplicate CIDs within this project's history (#929)
+        let cid_key = storage::StorageKey::ProjectCid(
+            normalized_project_id.clone(),
+            normalized_cid.clone(),
+        );
+        if env.storage().persistent().has(&cid_key) {
+            return Err(Error::DuplicateCid);
+        }
 
         let timestamp = env.ledger().timestamp();
 
@@ -249,6 +259,11 @@ impl ProjectRegistry {
 
         // Store updated history
         storage::set_document_history(&env, &normalized_project_id, &history);
+
+        env.storage().persistent().set(&cid_key, &version_index);
+        env.storage()
+            .persistent()
+            .extend_ttl(&cid_key, 100_000, 500_000);
 
         // Update last recorded timestamp for monotonic enforcement
         storage::set_last_timestamp(&env, &normalized_project_id, timestamp);
@@ -285,6 +300,16 @@ impl ProjectRegistry {
 
     /// Return the maximum number of documents accepted by `anchor_document_batch`.
     /// Backend callers should split larger uploads into chunks no larger than this value.
+    /// Look up the version index for a CID in a project, if anchored (#929).
+    pub fn find_version_by_cid(env: Env, project_id: String, ipfs_cid: String) -> Option<u32> {
+        let normalized_project_id = normalize_project_id(&env, &project_id);
+        let normalized_cid = normalize_ipfs_cid(&env, &ipfs_cid);
+        env.storage().persistent().get(&storage::StorageKey::ProjectCid(
+            normalized_project_id,
+            normalized_cid,
+        ))
+    }
+
     pub fn get_max_batch_size(_env: Env) -> u32 {
         MAX_ANCHOR_BATCH_SIZE
     }

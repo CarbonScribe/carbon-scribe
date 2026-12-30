@@ -35,6 +35,10 @@ pub enum DataKey {
     BridgedCredit(String),
     /// The number of credits indexed for an epoch.
     EpochCreditCount(u64),
+    /// Append-only updater rotation history: Vec<(Address, from_timestamp)>.
+    UpdaterHistory,
+    /// Address that published the root for an epoch.
+    RootPublishedBy(u64),
     /// A bounded page of registry credit IDs for an epoch.
     EpochCreditIndex(u64, u32),
 }
@@ -69,7 +73,16 @@ pub struct CreditBridgedEvent {
     pub epoch_id: u64,
 }
 
-/// Event emitted when a new Merkle root is anchored
+/// Event emitted when the updater address is rotated
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct UpdaterChangedEvent {
+    pub previous: Address,
+    pub new: Address,
+    pub admin: Address,
+    pub timestamp: u64,
+}
+
 #[contractevent]
 #[derive(Clone, Debug)]
 pub struct RootUpdatedEvent {
@@ -148,6 +161,8 @@ pub enum MerkleBridgeError {
     /// was not deployed, the call trapped, or it returned a non-success
     /// response (#521).
     MintFailed = 19,
+    /// The new updater address is the same as the current one (#930)
+    NoStateChange = 20,
 }
 
 const DEFAULT_CHALLENGE_PERIOD: u64 = 3600;
@@ -292,13 +307,59 @@ impl MerkleBridge {
         caller.require_auth();
         Self::require_admin(&env, &caller)?;
 
+        let previous: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Updater)
+            .ok_or(MerkleBridgeError::NotInitialized)?;
+
+        if previous == new_updater {
+            return Err(MerkleBridgeError::NoStateChange);
+        }
+
         env.storage()
             .instance()
             .set(&DataKey::Updater, &new_updater);
 
-        log!(&env, "Updater address changed to: {}", new_updater);
+        // Append history
+        let mut hist: Vec<(Address, u64)> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::UpdaterHistory)
+            .unwrap_or_else(|| Vec::new(&env));
+        if hist.len() >= 100 {
+            hist.remove(0);
+        }
+        hist.push_back((new_updater.clone(), env.ledger().timestamp()));
+        env.storage()
+            .persistent()
+            .set(&DataKey::UpdaterHistory, &hist);
+        env.storage()
+            .persistent()
+            .extend_ttl(&DataKey::UpdaterHistory, 100_000, 500_000);
+
+        UpdaterChangedEvent {
+            previous,
+            new: new_updater,
+            admin: caller,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
 
         Ok(())
+    }
+
+    pub fn get_updater_history(env: Env) -> Vec<(Address, u64)> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::UpdaterHistory)
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    pub fn get_root_publisher(env: Env, epoch_id: u64) -> Option<Address> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::RootPublishedBy(epoch_id))
     }
 
     /// Set the root challenge period in seconds. Admin-only.
@@ -369,6 +430,9 @@ impl MerkleBridge {
         env.storage()
             .persistent()
             .set(&DataKey::RootPublishedAt(epoch_id), &published_at);
+        let updater_now: Address = env.storage().instance().get(&DataKey::Updater).unwrap();
+        env.storage().persistent().set(&DataKey::RootPublishedBy(epoch_id), &updater_now);
+        env.storage().persistent().extend_ttl(&DataKey::RootPublishedBy(epoch_id), 100_000, 500_000);
 
         RootProposedEvent {
             epoch_id,

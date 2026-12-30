@@ -13,4 +13,6 @@ pub enum ContractError {
     AttributeNotAttached = 7,
     InvalidToken = 8,
     InvalidValidityWindow = 9,
+    /// Tag was permanently revoked for this token and cannot be re-attached (#927).
+    AttributeRevoked = 10,
 }

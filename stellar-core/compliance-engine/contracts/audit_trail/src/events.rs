@@ -85,3 +85,38 @@ pub fn emit_provenance_validation_failed(env: &Env, caller: Address, attempted_e
     }
     .publish(env);
 }
+
+
+/// Emitter allowlist granted (#928). Topics: `emit_auth`, emitter.
+#[contractevent(topics = ["emit_auth"])]
+pub struct EmitterAuthorized {
+    pub emitter: Address,
+    pub admin: Address,
+    pub timestamp: u64,
+}
+
+/// Emitter allowlist revoked (#928). Topics: `emit_rev`, emitter.
+#[contractevent(topics = ["emit_rev"])]
+pub struct EmitterRevoked {
+    pub emitter: Address,
+    pub admin: Address,
+    pub timestamp: u64,
+}
+
+pub fn emit_emitter_authorized(env: &Env, emitter: Address, admin: Address) {
+    EmitterAuthorized {
+        emitter,
+        admin,
+        timestamp: env.ledger().timestamp(),
+    }
+    .publish(env);
+}
+
+pub fn emit_emitter_revoked(env: &Env, emitter: Address, admin: Address) {
+    EmitterRevoked {
+        emitter,
+        admin,
+        timestamp: env.ledger().timestamp(),
+    }
+    .publish(env);
+}

@@ -929,3 +929,9 @@ fn test_pruning_removes_fingerprint() {
     assert_ne!(fresh, original);
     assert_eq!(client.get_event_count(), 1);
 }
+
+
+#[test]
+fn emitter_no_state_change_error_exists() {
+    assert_eq!(AuditTrailError::NoStateChange as u32, 50);
+}
