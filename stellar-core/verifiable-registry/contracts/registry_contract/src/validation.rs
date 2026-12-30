@@ -1,13 +1,11 @@
-use soroban_sdk::String;
+use crate::types::Error;
+use soroban_sdk::{Address, Bytes, Executable, String};
 
 /// Identity normalize (CID already validated). Base32 CIDv1 is expected lowercase
 /// from `validate_ipfs_cid`. Kept as a single hook for future case folding.
 pub fn normalize_ipfs_cid(_env: &soroban_sdk::Env, cid: &String) -> String {
     cid.clone()
 }
-
-use crate::types::Error;
-use soroban_sdk::{Address, Bytes, Executable, String};
 
 const MAX_PROJECT_ID_LEN: u32 = 128;
 const MAX_DOCUMENT_TYPE_LEN: u32 = 100;

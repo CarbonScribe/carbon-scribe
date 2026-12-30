@@ -14,8 +14,8 @@ use soroban_sdk::{contract, contractimpl, Address, Env, String, Vec};
 use storage::extend_instance_ttl;
 use types::{CompactionConfig, DocumentRecord, Error, PaginatedProjects};
 use validation::{
-    normalize_project_id, validate_address, validate_document_type, validate_ipfs_cid,
-    validate_project_id,
+    normalize_ipfs_cid, normalize_project_id, validate_address, validate_document_type,
+    validate_ipfs_cid, validate_project_id,
 };
 
 /// Maximum documents accepted in one `anchor_document_batch` call.

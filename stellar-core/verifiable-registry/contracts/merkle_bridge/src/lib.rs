@@ -73,9 +73,7 @@ pub struct CreditBridgedEvent {
     pub epoch_id: u64,
 }
 
-/// Event emitted when a new Merkle root is anchored
-#[contractevent]
-#[derive(Clone, Debug)]
+/// Event emitted when the updater address is rotated
 #[contractevent]
 #[derive(Clone, Debug)]
 pub struct UpdaterChangedEvent {
@@ -163,6 +161,8 @@ pub enum MerkleBridgeError {
     /// was not deployed, the call trapped, or it returned a non-success
     /// response (#521).
     MintFailed = 19,
+    /// The new updater address is the same as the current one (#930)
+    NoStateChange = 20,
 }
 
 const DEFAULT_CHALLENGE_PERIOD: u64 = 3600;

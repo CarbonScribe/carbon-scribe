@@ -40,7 +40,6 @@ pub enum Event {
 }
 
 #[contracttype]
-#[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct RevocationRecord {
     pub revoked_at: u64,
@@ -247,7 +246,7 @@ impl TaxAttributeContract {
             .get(&DataKey::TokenAttributes(token_id))
             .unwrap_or(Vec::new(&env));
 
-        attached_tags.push_back(definition.tag_id);
+        attached_tags.push_back(definition.tag_id.clone());
         env.storage()
             .persistent()
             .set(&DataKey::TokenAttributes(token_id), &attached_tags);
